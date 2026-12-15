@@ -2046,6 +2046,7 @@ class KvRouterConfig:
         conditional_disagg_prefill_busy_threshold: Optional[float] = None,
         conditional_disagg_decode_busy_threshold: Optional[float] = None,
         conditional_disagg_d_rate_ratio: float = 0.75,
+        conditional_disagg_force_decode: bool = False,
         overlap_score_credit: float = 1.0,
         overlap_score_credit_decay: float = 0.0,
         prefill_load_scale: float = 1.0,
@@ -2126,6 +2127,7 @@ class KvRouterConfig:
             conditional_disagg_prefill_busy_threshold: Prefill busy threshold for load-aware conditional-disagg policies. When omitted, inherits router_queue_threshold when available.
             conditional_disagg_decode_busy_threshold: Decode-busy guard threshold that disables bypass when the selected decode worker's projected decode load exceeds this fraction of KV capacity (default: None).
             conditional_disagg_d_rate_ratio: For "prefill_only", decode/prefill per-worker prefill rate ratio (default: 0.75).
+            conditional_disagg_force_decode: For "prefill_only", send every max_tokens=1 request to decode (default: False).
             router_predicted_ttl_secs: Enables predict-on-route when set. This TTL
                 applies to entries in the local side indexer and requires
                 use_kv_events=True. Set to None to disable. Independent of

@@ -107,6 +107,8 @@ pub struct ConditionalDisaggConfig {
     pub decode_busy_threshold: Option<f64>,
     /// Decode/prefill per-worker prefill rate ratio `prefill_only` reads.
     pub d_rate_ratio: f64,
+    /// `prefill_only` sends every eligible request to decode, ignoring load.
+    pub force_decode: bool,
 }
 
 impl Default for ConditionalDisaggConfig {
@@ -119,6 +121,7 @@ impl Default for ConditionalDisaggConfig {
             prefill_busy_threshold: None,
             decode_busy_threshold: None,
             d_rate_ratio: default_conditional_disagg_d_rate_ratio(),
+            force_decode: false,
         }
     }
 }
@@ -425,6 +428,7 @@ impl ConditionalDisaggPolicy for IslOrLoadPolicy {
 pub struct PrefillOnlyPolicy {
     enabled: bool,
     d_rate_ratio: f64,
+    force_decode: bool,
 }
 
 /// `prefill_only` work on each side, in prompt tokens at that side's own rate.
@@ -441,11 +445,18 @@ impl PrefillOnlyPolicy {
         Self {
             enabled,
             d_rate_ratio,
+            force_decode: false,
         }
     }
 
+    /// Every eligible request goes to decode (accuracy checks of the decode path).
+    pub fn with_force_decode(mut self, force_decode: bool) -> Self {
+        self.force_decode = force_decode;
+        self
+    }
+
     pub fn from_config(config: &ConditionalDisaggConfig) -> Self {
-        Self::new(config.enabled, config.d_rate_ratio)
+        Self::new(config.enabled, config.d_rate_ratio).with_force_decode(config.force_decode)
     }
 
     pub fn disabled() -> Self {
@@ -490,7 +501,8 @@ impl ConditionalDisaggPolicy for PrefillOnlyPolicy {
 
     async fn should_bypass_remote_prefill(&self, input: ConditionalDisaggDecisionInput) -> bool {
         self.is_eligible(input.original_max_tokens)
-            && Self::work(input).is_some_and(|work| self.decode_finishes_first(work))
+            && (self.force_decode
+                || Self::work(input).is_some_and(|work| self.decode_finishes_first(work)))
     }
 
     fn is_eligible(&self, original_max_tokens: Option<u32>) -> bool {
@@ -892,6 +904,36 @@ mod tests {
         let input = warmup_input(1000, 1, 0, 0);
         assert!(prefill_only(1.0).should_bypass_remote_prefill(input).await);
         assert!(!prefill_only(0.5).should_bypass_remote_prefill(input).await);
+    }
+
+    #[tokio::test]
+    async fn prefill_only_force_decode_sends_every_eligible_request_to_decode() {
+        let config = ConditionalDisaggConfig {
+            enabled: true,
+            policy: ConditionalDisaggPolicyKind::PrefillOnly,
+            force_decode: true,
+            ..Default::default()
+        };
+        let policy = PrefillOnlyPolicy::from_config(&config);
+        // Idle prefill with a full hit, and no load signals at all: still decode.
+        assert!(
+            policy
+                .should_bypass_remote_prefill(warmup_input(1000, 0, 1000, 0))
+                .await
+        );
+        let unsignalled =
+            ConditionalDisaggDecisionInput::new(1000, 0).with_original_max_tokens(Some(1));
+        assert!(policy.should_bypass_remote_prefill(unsignalled).await);
+        let decodes = warmup_input(1000, 0, 0, 0).with_original_max_tokens(Some(2));
+        assert!(!policy.should_bypass_remote_prefill(decodes).await);
+        assert!(
+            !PrefillOnlyPolicy::from_config(&ConditionalDisaggConfig {
+                force_decode: false,
+                ..config
+            })
+            .should_bypass_remote_prefill(warmup_input(1000, 0, 1000, 0))
+            .await
+        );
     }
 
     #[tokio::test]

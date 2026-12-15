@@ -635,7 +635,7 @@ def test_conditional_disagg_prefill_only_runs_without_router_kv_events() -> None
                 "--no-router-kv-events",
                 "--router-conditional-disagg",
                 "--router-conditional-disagg-config",
-                '{"policy":"prefill_only","d_rate_ratio":0.6}',
+                '{"policy":"prefill_only","d_rate_ratio":0.6,"force_decode":true}',
             ]
         )
     )
@@ -646,6 +646,7 @@ def test_conditional_disagg_prefill_only_runs_without_router_kv_events() -> None
     assert kwargs["conditional_disagg_enabled"] is True
     assert kwargs["conditional_disagg_policy"] == "prefill_only"
     assert kwargs["conditional_disagg_d_rate_ratio"] == 0.6
+    assert kwargs["conditional_disagg_force_decode"] is True
 
 
 def test_conditional_disagg_d_rate_ratio_defaults_and_must_be_positive() -> None:
@@ -665,7 +666,9 @@ def test_conditional_disagg_d_rate_ratio_defaults_and_must_be_positive() -> None
         )
     )
     config.validate()
-    assert config.kv_router_kwargs()["conditional_disagg_d_rate_ratio"] == 0.75
+    kwargs = config.kv_router_kwargs()
+    assert kwargs["conditional_disagg_d_rate_ratio"] == 0.75
+    assert kwargs["conditional_disagg_force_decode"] is False
 
     config = FrontendConfig.from_cli_args(
         parser.parse_args(
@@ -750,6 +753,7 @@ def test_conditional_disagg_prefill_load_errors_without_busy_threshold() -> None
         ),
         ('{"prefill_busy_threshold":true}', "prefill_busy_threshold must be a number"),
         ('{"d_rate_ratio":"0.75"}', "d_rate_ratio must be a number"),
+        ('{"force_decode":1}', "force_decode must be a boolean"),
     ],
 )
 def test_conditional_disagg_config_rejects_invalid_json(
