@@ -78,12 +78,14 @@ _KV_ROUTER_FIELDS: tuple[str, ...] = (
     "conditional_disagg_eff_isl_ratio_threshold",
     "conditional_disagg_prefill_busy_threshold",
     "conditional_disagg_decode_busy_threshold",
+    "conditional_disagg_d_rate_ratio",
 )
 
 CONDITIONAL_DISAGG_POLICY_CHOICES: tuple[str, ...] = (
     "isl_bounding",
     "prefill_load",
     "isl_or_load",
+    "prefill_only",
 )
 LOAD_AWARE_CONDITIONAL_DISAGG_POLICIES: frozenset[str] = frozenset(
     {"prefill_load", "isl_or_load"}
@@ -95,6 +97,7 @@ _CONDITIONAL_DISAGG_CONFIG_FIELDS: dict[str, str] = {
     "eff_isl_ratio_threshold": "conditional_disagg_eff_isl_ratio_threshold",
     "prefill_busy_threshold": "conditional_disagg_prefill_busy_threshold",
     "decode_busy_threshold": "conditional_disagg_decode_busy_threshold",
+    "d_rate_ratio": "conditional_disagg_d_rate_ratio",
 }
 
 _LOAD_AWARE_KWARG_OVERRIDES = {
@@ -162,6 +165,13 @@ def _parse_conditional_disagg_config(value: str) -> dict[str, Any]:
             raise ValueError(
                 f"--router-conditional-disagg-config {field} must be a number"
             )
+    if "d_rate_ratio" in parsed and (
+        not isinstance(parsed["d_rate_ratio"], (int, float))
+        or isinstance(parsed["d_rate_ratio"], bool)
+    ):
+        raise ValueError(
+            "--router-conditional-disagg-config d_rate_ratio must be a number"
+        )
     return parsed
 
 
@@ -213,6 +223,7 @@ class KvRouterConfigBase(ConfigBase):
     conditional_disagg_eff_isl_ratio_threshold: float = 0.7
     conditional_disagg_prefill_busy_threshold: Optional[float] = None
     conditional_disagg_decode_busy_threshold: Optional[float] = None
+    conditional_disagg_d_rate_ratio: float = 0.75
     router_predicted_ttl_secs: Optional[float] = None
     load_aware: bool = False
 
@@ -683,7 +694,10 @@ class KvRouterArgGroup(ArgGroup):
                 "[EXPERIMENTAL] KV Router: JSON object for conditional "
                 "disaggregation policy settings. Supported fields: policy, "
                 "eff_isl_threshold, eff_isl_ratio_threshold, "
-                "prefill_busy_threshold, decode_busy_threshold."
+                "prefill_busy_threshold, decode_busy_threshold, d_rate_ratio. "
+                "Policy prefill_only moves only max_tokens=1 requests to decode, "
+                "when decode would finish them first (d_rate_ratio = decode/prefill "
+                "prefill speed, default 0.75)."
             ),
             arg_type=_conditional_disagg_config_arg,
             dest="conditional_disagg_config",

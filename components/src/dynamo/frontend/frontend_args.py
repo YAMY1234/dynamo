@@ -409,7 +409,16 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             )
         if self.conditional_disagg_enabled and self.router_mode != "kv":
             raise ValueError("--router-conditional-disagg requires --router-mode=kv")
-        if self.conditional_disagg_enabled and not self.use_kv_events:
+        if not self.conditional_disagg_d_rate_ratio > 0:
+            raise ValueError(
+                "--router-conditional-disagg-config d_rate_ratio must be > 0"
+            )
+        # prefill_only keeps decode routing load-only, so it reads no decode cache.
+        if (
+            self.conditional_disagg_enabled
+            and not self.use_kv_events
+            and self.conditional_disagg_policy != "prefill_only"
+        ):
             raise ValueError("--router-conditional-disagg requires --router-kv-events")
         self.validate_rejection_thresholds()
         # Direct mode ignores the thresholds.

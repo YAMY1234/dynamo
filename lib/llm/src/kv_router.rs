@@ -1981,6 +1981,7 @@ impl Drop for KvRouter {
 mod tests {
     use super::*;
     use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
+    use dynamo_kv_router::config::ConditionalDisaggPolicyKind;
     use dynamo_kv_router::plugins::worker_selection::{
         WorkerCandidate, WorkerCapacity, WorkerFilter, WorkerInputView, WorkerPicker,
         WorkerSelectionPolicyError, WorkerSelectionRequest,
@@ -2113,12 +2114,18 @@ mod tests {
                 for overlap_score_credit in [0.0, 1.0, 2.0] {
                     for use_kv_events in [false, true] {
                         for use_remote_indexer in [false, true] {
-                            for conditional_disagg_enabled in [false, true] {
+                            for (conditional_disagg_enabled, conditional_disagg_policy) in [
+                                (false, ConditionalDisaggPolicyKind::IslBounding),
+                                (true, ConditionalDisaggPolicyKind::IslBounding),
+                                // prefill_only recomputes on decode: decode keeps no cache source.
+                                (true, ConditionalDisaggPolicyKind::PrefillOnly),
+                            ] {
                                 let config = KvRouterConfig {
                                     overlap_score_credit,
                                     use_kv_events,
                                     use_remote_indexer,
                                     conditional_disagg_enabled,
+                                    conditional_disagg_policy,
                                     ..Default::default()
                                 };
                                 let reads_index = inputs.contains(WorkerInputs::CACHE)
@@ -2130,6 +2137,8 @@ mod tests {
                                         KvEventSourceRequirement::Unknown
                                     } else if role == Some(WorkerType::Decode)
                                         && conditional_disagg_enabled
+                                        && conditional_disagg_policy
+                                            != ConditionalDisaggPolicyKind::PrefillOnly
                                     {
                                         KvEventSourceRequirement::ConditionalDisaggDecodeCache
                                     } else {

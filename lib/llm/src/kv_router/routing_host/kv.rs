@@ -198,6 +198,9 @@ impl RoutingHost {
             cached_tokens: selection.cached_tokens,
             potential_decode_blocks: selection.potential_decode_blocks,
             total_kv_blocks,
+            active_prefill_tokens: selection
+                .selected_worker_load
+                .map(|load| load.active_prefill_tokens),
         }
     }
 
@@ -377,6 +380,77 @@ impl RoutingHost {
                 .ok_or_else(|| anyhow::anyhow!("advisory prefill selection returned no load")),
             SelectionOutcome::QueueRejected(_) => Ok(true),
         }
+    }
+
+    /// Advisory prefill selection for `request`: the worker, its queued prompt
+    /// tokens and its cached prefix. `None` when the selection is queue-rejected.
+    pub(crate) async fn prefill_route_load(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+    ) -> Result<Option<PrefillRouteLoad>, Error> {
+        // Same local-budget argument as `prefill_worker_busy`: a prefill-phase probe.
+        let budget = CleanupBudget::default();
+        if self.kv_router_if_enabled().is_none() {
+            return Err(anyhow::anyhow!("prefill load probe requires KV routing"));
+        }
+
+        let (outcome, _) = self
+            .select_with_session_affinity(request, RequestPhase::Prefill, true, &budget, |target| {
+                self.select_request_outcome(
+                    request,
+                    RequestPhase::Prefill,
+                    true,
+                    target,
+                    None,
+                    FindBestMatchAdmission::WithoutAdmission,
+                    &budget,
+                )
+            })
+            .await?;
+        match outcome {
+            SelectionOutcome::Routed(selection) => {
+                let load = selection.selected_worker_load.ok_or_else(|| {
+                    anyhow::anyhow!("advisory prefill selection returned no load")
+                })?;
+                Ok(Some(PrefillRouteLoad {
+                    worker: selection.worker,
+                    active_prefill_tokens: load.active_prefill_tokens,
+                    cached_tokens: selection.cached_tokens,
+                }))
+            }
+            SelectionOutcome::QueueRejected(_) => Ok(None),
+        }
+    }
+
+    /// Record `request`'s prompt blocks on `worker` in this host's approximate
+    /// index without booking load, as if this host had routed it there.
+    pub(crate) async fn record_query_only_prefix(
+        &self,
+        request: &PreprocessedRequest,
+        worker: WorkerWithDpRank,
+    ) -> Result<(), Error> {
+        let chooser = self.kv_router();
+        if !chooser.indexer().records_routing_decisions() {
+            return Ok(());
+        }
+        let routing_parts = RoutingRequestParts::new(request);
+        let routing = request.routing.as_ref();
+        let mut tokens_with_hashes =
+            TokensWithHashes::new(routing_parts.token_ids.to_vec(), chooser.block_size())
+                .with_is_eagle(chooser.is_eagle());
+        if let Some(infos) = routing_parts.block_mm_infos {
+            tokens_with_hashes = tokens_with_hashes.with_mm_infos(infos.to_vec());
+        }
+        if let Some(lora_name) = routing.and_then(|r| r.lora_name.clone()) {
+            tokens_with_hashes = tokens_with_hashes.with_lora_name(lora_name);
+        }
+        if let Some(cache_namespace) = routing.and_then(|r| r.cache_namespace.clone()) {
+            tokens_with_hashes = tokens_with_hashes.with_cache_namespace(cache_namespace);
+        }
+        chooser
+            .record_query_only_routing_decision(tokens_with_hashes, worker)
+            .await
+            .map_err(Error::from)
     }
 
     /// Move a plan's booking into a [`RequestGuard`] and record the routing

@@ -116,15 +116,9 @@ def _raise_if_sglang_error(finish_reason: dict[str, Any]) -> None:
     raise HttpError(status_code, message)
 
 
-def _raise_if_conditional_disagg_bypass(request: Dict[str, Any]) -> None:
-    if BYPASS_REMOTE_PREFILL_ANNOTATION not in (request.get("annotations") or []):
-        return
-    raise HttpError(
-        400,
-        f"Detected request annotation {BYPASS_REMOTE_PREFILL_ANNOTATION!r}, but "
-        "SGLang backend does not support conditional disaggregation yet. "
-        "Use vLLM or TensorRT-LLM for conditional disaggregation.",
-    )
+def _is_conditional_disagg_bypass(request: Dict[str, Any]) -> bool:
+    """The router skipped remote prefill: this decode worker prefills locally."""
+    return BYPASS_REMOTE_PREFILL_ANNOTATION in (request.get("annotations") or [])
 
 
 class FrontendDecodedVideo(np.ndarray, VideoDecoderWrapper):
@@ -752,7 +746,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             raise ValueError("native SGLang Generate requires token input")
 
         bootstrap_info: dict[str, Any] = {}
-        if self.serving_mode == DisaggregationMode.DECODE:
+        bypass = _is_conditional_disagg_bypass(request)
+        if self.serving_mode == DisaggregationMode.DECODE and not bypass:
             bootstrap_info = request.get("bootstrap_info") or {}
             if not bootstrap_info:
                 raise RuntimeError(
@@ -772,7 +767,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 context.trace_headers() if self.enable_trace else None
             ),
             routed_dp_rank=routing.get("dp_rank"),
-            prefill_dp_rank=routing.get("prefill_dp_rank"),
+            prefill_dp_rank=None if bypass else routing.get("prefill_dp_rank"),
             lora_path=self._resolve_lora(request),
             cache_salt=request_cache_salt(request),
             kv_hint=request.get("kv_hint"),
@@ -806,7 +801,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         routing = request.get("routing") or {}
         if self._first_token_source is not None:
             self._first_token_source.bind(context, routing.get("dp_rank"))
-        _raise_if_conditional_disagg_bypass(request)
         sglang_request_id = new_sglang_request_id()
         input_param = self._get_input_param(request)
         _validate_stop_token_ids(self, request)
@@ -897,26 +891,38 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 request, consumes_media=engine_consumes_media(self.engine)
             )
 
-            # Check if bootstrap_info is pre-computed in the request (from frontend)
-            bootstrap_info = request.get("bootstrap_info")
-
-            if not bootstrap_info:
-                raise RuntimeError(
-                    "bootstrap_info is required for disaggregated decode but was not provided"
-                )
-
-            logging.debug(
-                f"Using bootstrap_info: "
-                f"host={bootstrap_info['bootstrap_host']}, "
-                f"port={bootstrap_info['bootstrap_port']}, "
-                f"room={bootstrap_info['bootstrap_room']}"
-            )
-
-            trace_header = context.trace_headers() if self.enable_trace else None
-
             # Extract dp_rank from routing info (set by KV router)
             routing = request.get("routing") or {}
             dp_rank = routing.get("dp_rank")
+
+            # A conditional-disagg bypass has no remote prefill: the engine
+            # prefills locally, so no bootstrap or prefill rank is sent.
+            bootstrap_kwargs: Dict[str, Any] = {}
+            if not _is_conditional_disagg_bypass(request):
+                # Check if bootstrap_info is pre-computed in the request (from frontend)
+                bootstrap_info = request.get("bootstrap_info")
+
+                if not bootstrap_info:
+                    raise RuntimeError(
+                        "bootstrap_info is required for disaggregated decode but was not provided"
+                    )
+
+                logging.debug(
+                    f"Using bootstrap_info: "
+                    f"host={bootstrap_info['bootstrap_host']}, "
+                    f"port={bootstrap_info['bootstrap_port']}, "
+                    f"room={bootstrap_info['bootstrap_room']}"
+                )
+                bootstrap_kwargs = {
+                    "bootstrap_host": bootstrap_info["bootstrap_host"],
+                    "bootstrap_port": bootstrap_info["bootstrap_port"],
+                    "bootstrap_room": bootstrap_info["bootstrap_room"],
+                    **prefill_dp_rank_kwargs(
+                        self.engine, routing.get("prefill_dp_rank")
+                    ),
+                }
+
+            trace_header = context.trace_headers() if self.enable_trace else None
 
             # Decode re-extracts the media so its token layout matches prefill's
             # and the transferred KV lines up.
@@ -934,10 +940,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     thinking_budget_requested=thinking_budget_requested(request),
                 ),
                 **self._routed_experts_kwargs,
-                bootstrap_host=bootstrap_info["bootstrap_host"],
-                bootstrap_port=bootstrap_info["bootstrap_port"],
-                bootstrap_room=bootstrap_info["bootstrap_room"],
-                **prefill_dp_rank_kwargs(self.engine, routing.get("prefill_dp_rank")),
+                **bootstrap_kwargs,
                 external_trace_header=trace_header,
                 rid=sglang_request_id,
                 **routed_dp_rank_kwargs(self.engine, dp_rank),

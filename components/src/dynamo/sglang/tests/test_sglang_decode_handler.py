@@ -3404,9 +3404,7 @@ async def test_disagg_decode_bypass_prefills_locally_without_bootstrap(dp_rank):
         assert name not in kwargs
     assert kwargs["input_ids"] == [1, 2]
     assert kwargs["sampling_params"]["max_new_tokens"] == 1
-    routed_rank = {
-        name: kwargs[name] for name in ("routed_dp_rank",) if name in kwargs
-    }
+    routed_rank = {name: kwargs[name] for name in ("routed_dp_rank",) if name in kwargs}
     assert routed_rank == ({} if dp_rank is None else {"routed_dp_rank": dp_rank})
 
 

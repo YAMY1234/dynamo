@@ -452,9 +452,27 @@ impl PrefillOnlyPolicy {
         Self::new(false, DEFAULT_CONDITIONAL_DISAGG_D_RATE_RATIO)
     }
 
+    /// Each side's work in prompt tokens; `None` when either load signal is missing.
+    /// The prefill side reads cached prefixes wherever they were computed, so its
+    /// cost drops by the larger overlap; decode recomputes the whole prompt.
     pub fn work(input: ConditionalDisaggDecisionInput) -> Option<PrefillOnlyWork> {
-        let _ = input;
-        None
+        let prompt = input.prompt_tokens;
+        let overlap = input
+            .prefill_chosen_cached_tokens
+            .max(input.decode_chosen_cached_tokens)
+            .min(prompt);
+        Some(PrefillOnlyWork {
+            prefill_tokens: input
+                .prefill_chosen_load_tokens?
+                .saturating_add(prompt - overlap),
+            decode_tokens: input.decode_chosen_load_tokens?.saturating_add(prompt),
+        })
+    }
+
+    /// Decode finishes first iff `decode / r_D < prefill / r_P`, i.e.
+    /// `decode < d_rate_ratio * prefill`; a tie stays on prefill.
+    pub fn decode_finishes_first(&self, work: PrefillOnlyWork) -> bool {
+        (work.decode_tokens as f64) < self.d_rate_ratio * work.prefill_tokens as f64
     }
 }
 
@@ -471,12 +489,12 @@ impl ConditionalDisaggPolicy for PrefillOnlyPolicy {
     }
 
     async fn should_bypass_remote_prefill(&self, input: ConditionalDisaggDecisionInput) -> bool {
-        let _ = input;
-        false
+        self.is_eligible(input.original_max_tokens)
+            && Self::work(input).is_some_and(|work| self.decode_finishes_first(work))
     }
 
-    fn is_eligible(&self, _original_max_tokens: Option<u32>) -> bool {
-        true
+    fn is_eligible(&self, original_max_tokens: Option<u32>) -> bool {
+        self.enabled && original_max_tokens == Some(1)
     }
 
     fn needs_worker_load_tokens(&self) -> bool {
@@ -791,14 +809,22 @@ mod tests {
     async fn prefill_only_keeps_idle_prefill_on_prefill() {
         // D is slower: with both sides idle, P finishes first.
         let policy = prefill_only(0.75);
-        assert!(!policy.should_bypass_remote_prefill(warmup_input(1000, 0, 0, 0)).await);
+        assert!(
+            !policy
+                .should_bypass_remote_prefill(warmup_input(1000, 0, 0, 0))
+                .await
+        );
     }
 
     #[tokio::test]
     async fn prefill_only_moves_to_decode_when_prefill_is_queued() {
         // D: 1000 tokens; P: (4000 + 1000) * 0.75 = 3750 rate-adjusted.
         let policy = prefill_only(0.75);
-        assert!(policy.should_bypass_remote_prefill(warmup_input(1000, 4000, 0, 0)).await);
+        assert!(
+            policy
+                .should_bypass_remote_prefill(warmup_input(1000, 4000, 0, 0))
+                .await
+        );
         assert_eq!(
             PrefillOnlyPolicy::work(warmup_input(1000, 4000, 0, 0)),
             Some(PrefillOnlyWork {
@@ -812,16 +838,28 @@ mod tests {
     async fn prefill_only_counts_queued_decode_prefill() {
         // D: 3000 + 1000 = 4000 > 3750.
         let policy = prefill_only(0.75);
-        assert!(!policy.should_bypass_remote_prefill(warmup_input(1000, 4000, 0, 3000)).await);
+        assert!(
+            !policy
+                .should_bypass_remote_prefill(warmup_input(1000, 4000, 0, 3000))
+                .await
+        );
     }
 
     #[tokio::test]
     async fn prefill_only_prefill_cost_subtracts_the_larger_overlap() {
         let policy = prefill_only(0.75);
         // No cache: P (1000 + 1000) * 0.75 = 1500 > D 1000.
-        assert!(policy.should_bypass_remote_prefill(warmup_input(1000, 1000, 0, 0)).await);
+        assert!(
+            policy
+                .should_bypass_remote_prefill(warmup_input(1000, 1000, 0, 0))
+                .await
+        );
         // P-side hit of 800: P (1000 + 200) * 0.75 = 900 < D 1000.
-        assert!(!policy.should_bypass_remote_prefill(warmup_input(1000, 1000, 800, 0)).await);
+        assert!(
+            !policy
+                .should_bypass_remote_prefill(warmup_input(1000, 1000, 800, 0))
+                .await
+        );
         // A decode-side hit counts the same; the larger one wins.
         let decode_hit = input(1000, 800)
             .with_original_max_tokens(Some(1))
@@ -842,7 +880,11 @@ mod tests {
     async fn prefill_only_equal_finish_stays_on_prefill() {
         // P (250 + 750) * 0.75 = 750 == D 750.
         let policy = prefill_only(0.75);
-        assert!(!policy.should_bypass_remote_prefill(warmup_input(750, 250, 0, 0)).await);
+        assert!(
+            !policy
+                .should_bypass_remote_prefill(warmup_input(750, 250, 0, 0))
+                .await
+        );
     }
 
     #[tokio::test]

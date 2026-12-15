@@ -2045,6 +2045,7 @@ class KvRouterConfig:
         conditional_disagg_eff_isl_ratio_threshold: float = 0.7,
         conditional_disagg_prefill_busy_threshold: Optional[float] = None,
         conditional_disagg_decode_busy_threshold: Optional[float] = None,
+        conditional_disagg_d_rate_ratio: float = 0.75,
         overlap_score_credit: float = 1.0,
         overlap_score_credit_decay: float = 0.0,
         prefill_load_scale: float = 1.0,
@@ -2119,11 +2120,12 @@ class KvRouterConfig:
             shared_cache_multiplier: Deprecated; set this in the default policy parameters. Omitted values use the policy default (0.5 when shared cache is enabled).
             shared_cache_type: External shared KV cache type, "none" or "hicache" (default: "none").
             conditional_disagg_enabled: Enable conditional-disagg bypass from prefill to decode (default: False).
-            conditional_disagg_policy: Conditional-disagg policy, one of "isl_bounding", "prefill_load", or "isl_or_load" (default: "isl_bounding").
+            conditional_disagg_policy: Conditional-disagg policy, one of "isl_bounding", "prefill_load", "isl_or_load", or "prefill_only" (default: "isl_bounding").
             conditional_disagg_eff_isl_threshold: For "isl_bounding" and the ISL arm of "isl_or_load", require effective ISL to be below this many tokens (default: 2048).
             conditional_disagg_eff_isl_ratio_threshold: For "isl_bounding" and the ISL arm of "isl_or_load", require effective ISL / raw ISL to be below this value (default: 0.7).
             conditional_disagg_prefill_busy_threshold: Prefill busy threshold for load-aware conditional-disagg policies. When omitted, inherits router_queue_threshold when available.
             conditional_disagg_decode_busy_threshold: Decode-busy guard threshold that disables bypass when the selected decode worker's projected decode load exceeds this fraction of KV capacity (default: None).
+            conditional_disagg_d_rate_ratio: For "prefill_only", decode/prefill per-worker prefill rate ratio (default: 0.75).
             router_predicted_ttl_secs: Enables predict-on-route when set. This TTL
                 applies to entries in the local side indexer and requires
                 use_kv_events=True. Set to None to disable. Independent of

@@ -342,6 +342,17 @@ pub(crate) struct RoutePlanSignals {
     pub(crate) cached_tokens: usize,
     pub(crate) potential_decode_blocks: u64,
     pub(crate) total_kv_blocks: Option<u64>,
+    /// Prompt tokens this host tracks as not yet prefilled on `worker`.
+    pub(crate) active_prefill_tokens: Option<usize>,
+}
+
+/// The prefill worker an advisory selection would pick, with its queued prompt
+/// tokens and the prefix it already holds by this host's index.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PrefillRouteLoad {
+    pub(crate) worker: WorkerWithDpRank,
+    pub(crate) active_prefill_tokens: usize,
+    pub(crate) cached_tokens: usize,
 }
 
 impl RoutePreview {

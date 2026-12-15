@@ -29,7 +29,7 @@ impl KvEventSourceRequirement {
         }
 
         match worker_role {
-            Some(WorkerType::Decode) if config.conditional_disagg_enabled => {
+            Some(WorkerType::Decode) if config.conditional_disagg_reads_decode_cache() => {
                 Self::ConditionalDisaggDecodeCache
             }
             Some(_) => Self::CacheAwareRouting,

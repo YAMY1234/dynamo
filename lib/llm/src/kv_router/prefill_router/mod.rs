@@ -287,6 +287,7 @@ pub struct PrefillRouter {
     conditional_disagg_prefill_busy_threshold: Option<f64>,
     /// Dedicated decode-busy guard threshold. `None` means disabled.
     conditional_disagg_decode_busy_threshold: Option<f64>,
+    bypass_stats: conditional_bypass::BypassStats,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     /// Model name (used for logging / lifecycle messages).
     model_name: String,
@@ -518,14 +519,17 @@ impl
             {
                 Ok(Some(decision)) => {
                     let worker = decision.plan.worker();
-                    tracing::info!(
-                        request_id = %request_id,
-                        worker_id = worker.worker_id,
-                        dp_rank = worker.dp_rank,
-                        net_new_tokens = decision.net_new_tokens,
-                        overlap_tokens = decision.overlap_tokens,
-                        "Conditional disagg routing to decode worker"
-                    );
+                    // prefill_only logs each decision at debug and totals at info.
+                    if !self.conditional_disagg_policy.needs_worker_load_tokens() {
+                        tracing::info!(
+                            request_id = %request_id,
+                            worker_id = worker.worker_id,
+                            dp_rank = worker.dp_rank,
+                            net_new_tokens = decision.net_new_tokens,
+                            overlap_tokens = decision.overlap_tokens,
+                            "Conditional disagg routing to decode worker"
+                        );
+                    }
 
                     let mut conditional_request = conditional_request;
                     conditional_request.ensure_tracker();
@@ -770,7 +774,8 @@ impl
         let existing_override = decode_req.router_config_override.take();
         decode_req.router_config_override = Some(build_decode_router_override(
             existing_override,
-            self.conditional_disagg_policy.is_enabled(),
+            self.conditional_disagg_policy.is_enabled()
+                && self.conditional_disagg_policy.reads_decode_cache(),
         ));
 
         let annotated = |name| decode_req.annotations.iter().any(|a| a == name);
@@ -1437,6 +1442,95 @@ mod tests {
         assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
         drop(router);
         runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_only_checks_max_tokens_before_any_decode_probe() {
+        use crate::kv_router::KvRouter;
+        use dynamo_kv_router::config::ConditionalDisaggPolicyKind;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let endpoint = distributed
+            .namespace("prefill-only-eligibility")
+            .unwrap()
+            .component("decode")
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        let (_workers_tx, workers) = watch::channel(HashMap::<u64, ModelRuntimeConfig>::new());
+        let config = KvRouterConfig {
+            skip_initial_worker_wait: true,
+            use_kv_events: false,
+            router_track_active_blocks: false,
+            ..Default::default()
+        };
+        let chooser = KvRouter::new(
+            endpoint,
+            client.clone(),
+            workers,
+            None,
+            16,
+            SelectionPolicySource::Registry,
+            Some(config),
+            None,
+            "decode",
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let host = Arc::new(
+            RoutingHost::builder(client, RouterMode::KV)
+                .kv_router(Arc::new(chooser))
+                .build()
+                .await
+                .unwrap(),
+        );
+        let router = active_conditional_router_with(KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_policy: ConditionalDisaggPolicyKind::PrefillOnly,
+            ..Default::default()
+        });
+        assert!(router.decode_routing_host.set(host).is_ok());
+
+        // An unknown decode target makes any decode preview fail, so `Ok(None)`
+        // proves the ineligible request returned before probing.
+        for (max_tokens, probed) in [(None, false), (Some(16), false), (Some(1), true)] {
+            let mut request = query_only_request();
+            request.annotations.clear();
+            request.stop_conditions.max_tokens = max_tokens;
+            request.routing_mut().decode_worker_id = Some(u64::MAX);
+            let result = router
+                .plan_conditional_disagg_decode(&SingleIn::new(request), "request")
+                .await;
+            assert_eq!(result.is_err(), probed, "max_tokens={max_tokens:?}");
+            assert!(probed || matches!(result, Ok(None)));
+        }
+        assert_eq!(router.bypass_stats.counts().eligible, 0);
+        drop(router);
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn prefill_only_keeps_decode_routing_load_only() {
+        let router = active_conditional_router_with(KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_policy:
+                dynamo_kv_router::config::ConditionalDisaggPolicyKind::PrefillOnly,
+            ..Default::default()
+        });
+        assert!(router.conditional_disagg_enabled());
+        assert!(!router.conditional_disagg_policy.reads_decode_cache());
+        let isl = active_conditional_router();
+        assert!(isl.conditional_disagg_policy.reads_decode_cache());
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ use dynamo_worker_selection::host::SelectionConfigHostExt;
 pub use dynamo_worker_selection::{ConditionalDisaggConfig, ConditionalDisaggPolicyKind};
 pub use dynamo_worker_selection::{SelectionConfig, SharedCacheType};
 use dynamo_worker_selection::{
-    default_conditional_disagg_eff_isl_ratio_threshold,
+    default_conditional_disagg_d_rate_ratio, default_conditional_disagg_eff_isl_ratio_threshold,
     default_conditional_disagg_eff_isl_threshold,
 };
 use dynamo_worker_selection::{
@@ -151,6 +151,7 @@ fn log_env_config(config: &KvRouterConfig) {
         conditional_disagg_eff_isl_ratio_threshold = config.conditional_disagg_eff_isl_ratio_threshold,
         conditional_disagg_prefill_busy_threshold = ?config.conditional_disagg_prefill_busy_threshold,
         conditional_disagg_decode_busy_threshold = ?config.conditional_disagg_decode_busy_threshold,
+        conditional_disagg_d_rate_ratio = config.conditional_disagg_d_rate_ratio,
         router_predicted_ttl_secs = ?config.router_predicted_ttl_secs,
         router_ttl_secs = config.router_ttl_secs,
         router_event_threads = config.router_event_threads,
@@ -322,6 +323,9 @@ fn kv_router_config_from_lookup(
     ) {
         config.conditional_disagg_decode_busy_threshold = Some(value);
     }
+    if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_CONDITIONAL_DISAGG_D_RATE_RATIO") {
+        config.conditional_disagg_d_rate_ratio = value;
+    }
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_PREDICTED_TTL_SECS") {
         config.router_predicted_ttl_secs = Some(value);
     }
@@ -411,6 +415,7 @@ struct KvRouterConfigSerde {
     conditional_disagg_eff_isl_ratio_threshold: f64,
     conditional_disagg_prefill_busy_threshold: Option<f64>,
     conditional_disagg_decode_busy_threshold: Option<f64>,
+    conditional_disagg_d_rate_ratio: f64,
 }
 
 impl Default for KvRouterConfigSerde {
@@ -459,6 +464,7 @@ impl Default for KvRouterConfigSerde {
                 .conditional_disagg_prefill_busy_threshold,
             conditional_disagg_decode_busy_threshold: config
                 .conditional_disagg_decode_busy_threshold,
+            conditional_disagg_d_rate_ratio: config.conditional_disagg_d_rate_ratio,
         }
     }
 }
@@ -647,6 +653,17 @@ pub struct KvRouterConfig {
     /// the guard is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_disagg_decode_busy_threshold: Option<f64>,
+
+    /// `PrefillOnlyPolicy` decode/prefill per-worker prefill rate ratio.
+    #[serde(
+        default = "default_conditional_disagg_d_rate_ratio",
+        skip_serializing_if = "is_default_conditional_disagg_d_rate_ratio"
+    )]
+    pub conditional_disagg_d_rate_ratio: f64,
+}
+
+fn is_default_conditional_disagg_d_rate_ratio(value: &f64) -> bool {
+    *value == default_conditional_disagg_d_rate_ratio()
 }
 
 fn is_default_conditional_disagg_eff_isl_threshold(value: &usize) -> bool {
@@ -701,6 +718,7 @@ impl Default for KvRouterConfig {
                 default_conditional_disagg_eff_isl_ratio_threshold(),
             conditional_disagg_prefill_busy_threshold: None,
             conditional_disagg_decode_busy_threshold: None,
+            conditional_disagg_d_rate_ratio: default_conditional_disagg_d_rate_ratio(),
         }
     }
 }
@@ -768,6 +786,7 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
                 .conditional_disagg_prefill_busy_threshold,
             conditional_disagg_decode_busy_threshold: compat
                 .conditional_disagg_decode_busy_threshold,
+            conditional_disagg_d_rate_ratio: compat.conditional_disagg_d_rate_ratio,
         };
         config.validate()?;
         Ok(config)
@@ -843,6 +862,16 @@ fn validate_kv_router_config(config: &KvRouterConfig) -> Result<(), String> {
         }
     }
     if config.conditional_disagg_enabled
+        && config.conditional_disagg_policy == ConditionalDisaggPolicyKind::PrefillOnly
+        && !(config.conditional_disagg_d_rate_ratio.is_finite()
+            && config.conditional_disagg_d_rate_ratio > 0.0)
+    {
+        return Err(format!(
+            "conditional_disagg d_rate_ratio must be a finite number > 0, got {}",
+            config.conditional_disagg_d_rate_ratio
+        ));
+    }
+    if config.conditional_disagg_enabled
         && let Some(threshold) = config.conditional_disagg_decode_busy_threshold
     {
         tracing::info!(
@@ -857,6 +886,11 @@ fn validate_kv_router_config(config: &KvRouterConfig) -> Result<(), String> {
 }
 
 impl KvRouterConfig {
+    /// Whether conditional disaggregation makes decode routing read decode-side cache.
+    pub fn conditional_disagg_reads_decode_cache(&self) -> bool {
+        self.conditional_disagg_enabled && self.conditional_disagg_policy.reads_decode_cache()
+    }
+
     /// Apply explicit process-wide YAML settings over legacy flags/defaults at startup.
     pub fn apply_policy_config(&mut self) -> Result<(), String> {
         let settings = self
@@ -1276,7 +1310,8 @@ impl From<&KvRouterConfig> for SelectionConfig {
             .with_router_temperature(config.router_temperature)
             .with_shared_cache_multiplier(config.shared_cache_multiplier)
             .with_shared_cache_type(config.shared_cache_type)
-            .with_conditional_disagg_enabled(config.conditional_disagg_enabled)
+            // Decode keeps plain (load-only) inputs unless the policy reads decode cache.
+            .with_conditional_disagg_enabled(config.conditional_disagg_reads_decode_cache())
     }
 }
 
@@ -1289,6 +1324,7 @@ impl From<&KvRouterConfig> for ConditionalDisaggConfig {
             eff_isl_ratio_threshold: config.conditional_disagg_eff_isl_ratio_threshold,
             prefill_busy_threshold: config.conditional_disagg_prefill_busy_threshold,
             decode_busy_threshold: config.conditional_disagg_decode_busy_threshold,
+            d_rate_ratio: config.conditional_disagg_d_rate_ratio,
         }
     }
 }
@@ -1644,6 +1680,40 @@ mod tests {
         assert_eq!(config.conditional_disagg_prefill_busy_threshold, Some(0.9));
         assert_eq!(config.conditional_disagg_decode_busy_threshold, Some(0.1));
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn prefill_only_config_keeps_decode_load_only_and_reads_d_rate_ratio() {
+        let config = config_from_values(&[
+            ("DYN_ROUTER_CONDITIONAL_DISAGG", "true"),
+            ("DYN_ROUTER_CONDITIONAL_DISAGG_POLICY", "prefill_only"),
+            ("DYN_ROUTER_CONDITIONAL_DISAGG_D_RATE_RATIO", "0.6"),
+            ("DYN_ROUTER_USE_KV_EVENTS", "false"),
+        ]);
+        assert_eq!(
+            config.conditional_disagg_policy,
+            ConditionalDisaggPolicyKind::PrefillOnly
+        );
+        assert_eq!(config.conditional_disagg_d_rate_ratio, 0.6);
+        assert!(config.validate().is_ok());
+        assert!(!config.conditional_disagg_reads_decode_cache());
+        assert!(!SelectionConfig::from(&config).conditional_disagg_enabled());
+        assert_eq!(ConditionalDisaggConfig::from(&config).d_rate_ratio, 0.6);
+
+        let isl = config_from_values(&[("DYN_ROUTER_CONDITIONAL_DISAGG", "true")]);
+        assert_eq!(isl.conditional_disagg_d_rate_ratio, 0.75);
+        assert!(isl.conditional_disagg_reads_decode_cache());
+        assert!(SelectionConfig::from(&isl).conditional_disagg_enabled());
+
+        let bad = KvRouterConfig {
+            conditional_disagg_d_rate_ratio: 0.0,
+            ..config.clone()
+        };
+        assert!(bad.validate().unwrap_err().contains("d_rate_ratio"));
+
+        let round_trip: KvRouterConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(round_trip.conditional_disagg_d_rate_ratio, 0.6);
     }
 
     #[test]
@@ -2219,6 +2289,7 @@ worker_selection:
             "conditional_disagg_eff_isl_ratio_threshold",
             "conditional_disagg_prefill_busy_threshold",
             "conditional_disagg_decode_busy_threshold",
+            "conditional_disagg_d_rate_ratio",
             "enable_session_prefix_index",
         ] {
             assert!(value.get(post_v1_3_field).is_none(), "{post_v1_3_field}");
