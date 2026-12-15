@@ -36,9 +36,11 @@ mod trace;
 
 pub use conditional_disagg::{
     ConditionalDisaggConfig, ConditionalDisaggDecisionInput, ConditionalDisaggPolicy,
-    ConditionalDisaggPolicyKind, DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD,
+    ConditionalDisaggPolicyKind, DEFAULT_CONDITIONAL_DISAGG_D_RATE_RATIO,
+    DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD,
     DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_THRESHOLD, IslBoundingPolicy, IslOrLoadPolicy,
-    PrefillLoadPolicy, default_conditional_disagg_eff_isl_ratio_threshold,
+    PrefillLoadPolicy, PrefillOnlyPolicy, PrefillOnlyWork, default_conditional_disagg_d_rate_ratio,
+    default_conditional_disagg_eff_isl_ratio_threshold,
     default_conditional_disagg_eff_isl_threshold, make_conditional_disagg_policy,
     policy_needs_prefill_worker_busy,
 };

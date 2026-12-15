@@ -28,6 +28,7 @@ from dynamo.sglang.protocol import (
     StopConditions,
 )
 from dynamo.sglang.request_handlers.llm.decode_handler import (
+    BYPASS_REMOTE_PREFILL_ANNOTATION,
     DecodeWorkerHandler,
     _extract_sglang_stop_reason,
     _kv_cache_hit_engine_data,
@@ -3352,6 +3353,90 @@ async def test_disagg_decode_passes_prefill_dp_rank_to_engine(rank_kwarg, dp_ran
         if name in kwargs
     }
     assert routed_rank == ({} if dp_rank is None else {rank_kwarg: dp_rank})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dp_rank", [None, 1])
+async def test_disagg_decode_bypass_prefills_locally_without_bootstrap(dp_rank):
+    handler = _new_decode_handler()
+    handler.serving_mode = DisaggregationMode.DECODE
+    handler._enable_frontend_decoding = False
+    handler._mm_hashes_supported = False
+    handler._engine_supports_priority = False
+    handler._routed_experts_kwargs = {}
+    handler.enable_trace = False
+    handler._get_input_param = lambda request: {"input_ids": [1, 2]}
+    handler._resolve_lora = lambda request: None
+    chunk = {
+        "index": 0,
+        "output_ids": [42],
+        "meta_info": {"id": "sample-0", "finish_reason": {"type": "length"}},
+    }
+
+    async def generate(*, routed_dp_rank=None, disagg_prefill_dp_rank=None, **kwargs):
+        pass
+
+    handler.engine = SimpleNamespace(
+        async_generate=create_autospec(generate, return_value=_stream([chunk]))
+    )
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        trace_id="trace-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+    request = {
+        "sampling_options": {"n": 1},
+        "stop_conditions": {"max_tokens": 1},
+        "routing": {"dp_rank": dp_rank, "prefill_dp_rank": 3},
+        "annotations": [BYPASS_REMOTE_PREFILL_ANNOTATION],
+    }
+    outputs = [output async for output in handler.generate(request, context)]
+
+    assert outputs
+    kwargs = handler.engine.async_generate.await_args.kwargs
+    for name in (
+        "bootstrap_host",
+        "bootstrap_port",
+        "bootstrap_room",
+        "disagg_prefill_dp_rank",
+    ):
+        assert name not in kwargs
+    assert kwargs["input_ids"] == [1, 2]
+    assert kwargs["sampling_params"]["max_new_tokens"] == 1
+    routed_rank = {
+        name: kwargs[name] for name in ("routed_dp_rank",) if name in kwargs
+    }
+    assert routed_rank == ({} if dp_rank is None else {"routed_dp_rank": dp_rank})
+
+
+@pytest.mark.asyncio
+async def test_disagg_decode_without_bypass_still_requires_bootstrap():
+    handler = _new_decode_handler()
+    handler.serving_mode = DisaggregationMode.DECODE
+    handler._enable_frontend_decoding = False
+    handler._mm_hashes_supported = False
+    handler._engine_supports_priority = False
+    handler._routed_experts_kwargs = {}
+    handler.enable_trace = False
+    handler._get_input_param = lambda request: {"input_ids": [1, 2]}
+    handler._resolve_lora = lambda request: None
+    handler.engine = SimpleNamespace(async_generate=AsyncMock())
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        trace_id="trace-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+    request = {
+        "sampling_options": {"n": 1},
+        "stop_conditions": {"max_tokens": 1},
+        "routing": {"dp_rank": 0},
+    }
+
+    with pytest.raises(RuntimeError, match="bootstrap_info is required"):
+        [output async for output in handler.generate(request, context)]
+    handler.engine.async_generate.assert_not_awaited()
 
 
 def test_build_native_generate_request_forwards_prefill_dp_rank():

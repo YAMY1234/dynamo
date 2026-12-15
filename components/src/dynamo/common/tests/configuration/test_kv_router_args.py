@@ -623,6 +623,66 @@ def test_conditional_disagg_requires_router_kv_events() -> None:
         config.validate()
 
 
+def test_conditional_disagg_prefill_only_runs_without_router_kv_events() -> None:
+    parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(parser)
+
+    config = FrontendConfig.from_cli_args(
+        parser.parse_args(
+            [
+                "--router-mode",
+                "kv",
+                "--no-router-kv-events",
+                "--router-conditional-disagg",
+                "--router-conditional-disagg-config",
+                '{"policy":"prefill_only","d_rate_ratio":0.6}',
+            ]
+        )
+    )
+    config.validate()
+    kwargs = config.kv_router_kwargs()
+
+    assert kwargs["use_kv_events"] is False
+    assert kwargs["conditional_disagg_enabled"] is True
+    assert kwargs["conditional_disagg_policy"] == "prefill_only"
+    assert kwargs["conditional_disagg_d_rate_ratio"] == 0.6
+
+
+def test_conditional_disagg_d_rate_ratio_defaults_and_must_be_positive() -> None:
+    parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(parser)
+
+    config = FrontendConfig.from_cli_args(
+        parser.parse_args(
+            [
+                "--router-mode",
+                "kv",
+                "--no-router-kv-events",
+                "--router-conditional-disagg",
+                "--router-conditional-disagg-config",
+                '{"policy":"prefill_only"}',
+            ]
+        )
+    )
+    config.validate()
+    assert config.kv_router_kwargs()["conditional_disagg_d_rate_ratio"] == 0.75
+
+    config = FrontendConfig.from_cli_args(
+        parser.parse_args(
+            [
+                "--router-mode",
+                "kv",
+                "--no-router-kv-events",
+                "--router-conditional-disagg",
+                "--router-conditional-disagg-config",
+                '{"policy":"prefill_only","d_rate_ratio":0}',
+            ]
+        )
+    )
+    with pytest.raises(ValueError, match="d_rate_ratio must be > 0"):
+        config.validate()
+
+
 def test_conditional_disagg_prefill_busy_threshold_defaults_to_queue_threshold(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -689,6 +749,7 @@ def test_conditional_disagg_prefill_load_errors_without_busy_threshold() -> None
             "eff_isl_ratio_threshold must be a number",
         ),
         ('{"prefill_busy_threshold":true}', "prefill_busy_threshold must be a number"),
+        ('{"d_rate_ratio":"0.75"}', "d_rate_ratio must be a number"),
     ],
 )
 def test_conditional_disagg_config_rejects_invalid_json(

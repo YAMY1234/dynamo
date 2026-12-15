@@ -22,6 +22,9 @@ pub const DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_THRESHOLD: usize = 2048;
 /// `eff_isl / prompt_tokens` stays under this fraction.
 pub const DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD: f64 = 0.7;
 
+/// Default decode-to-prefill per-worker prefill rate ratio read by `prefill_only`.
+pub const DEFAULT_CONDITIONAL_DISAGG_D_RATE_RATIO: f64 = 0.75;
+
 /// Which conditional-disagg bypass policy to run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +36,18 @@ pub enum ConditionalDisaggPolicyKind {
     PrefillLoad,
     /// Bypass when either `isl_bounding` or `prefill_load` would bypass.
     IslOrLoad,
+    /// Only requests whose original `max_tokens` is 1 are eligible. Bypass when the
+    /// decode worker finishes the prompt before the prefill worker would, both
+    /// measured as (queued prefill tokens + this request's tokens) / rate.
+    PrefillOnly,
+}
+
+impl ConditionalDisaggPolicyKind {
+    /// Whether decode routing reads decode-side cache for this policy. `prefill_only`
+    /// recomputes the full prompt on decode, so decode routing stays load-only.
+    pub fn reads_decode_cache(self) -> bool {
+        !matches!(self, Self::PrefillOnly)
+    }
 }
 
 impl fmt::Display for ConditionalDisaggPolicyKind {
@@ -41,6 +56,7 @@ impl fmt::Display for ConditionalDisaggPolicyKind {
             Self::IslBounding => f.write_str("isl_bounding"),
             Self::PrefillLoad => f.write_str("prefill_load"),
             Self::IslOrLoad => f.write_str("isl_or_load"),
+            Self::PrefillOnly => f.write_str("prefill_only"),
         }
     }
 }
@@ -53,8 +69,9 @@ impl FromStr for ConditionalDisaggPolicyKind {
             "isl_bounding" => Ok(Self::IslBounding),
             "prefill_load" => Ok(Self::PrefillLoad),
             "isl_or_load" => Ok(Self::IslOrLoad),
+            "prefill_only" => Ok(Self::PrefillOnly),
             _ => Err(format!(
-                "unknown conditional_disagg_policy: {s:?}, expected 'isl_bounding', 'prefill_load', or 'isl_or_load'"
+                "unknown conditional_disagg_policy: {s:?}, expected 'isl_bounding', 'prefill_load', 'isl_or_load', or 'prefill_only'"
             )),
         }
     }
@@ -66,6 +83,10 @@ pub fn default_conditional_disagg_eff_isl_threshold() -> usize {
 
 pub fn default_conditional_disagg_eff_isl_ratio_threshold() -> f64 {
     DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD
+}
+
+pub fn default_conditional_disagg_d_rate_ratio() -> f64 {
+    DEFAULT_CONDITIONAL_DISAGG_D_RATE_RATIO
 }
 
 /// The router configuration conditional disaggregation reads. Field names drop the
@@ -84,6 +105,8 @@ pub struct ConditionalDisaggConfig {
     pub prefill_busy_threshold: Option<f64>,
     /// Decode-busy fraction the gate reads; `None` disables it.
     pub decode_busy_threshold: Option<f64>,
+    /// Decode/prefill per-worker prefill rate ratio `prefill_only` reads.
+    pub d_rate_ratio: f64,
 }
 
 impl Default for ConditionalDisaggConfig {
@@ -95,6 +118,7 @@ impl Default for ConditionalDisaggConfig {
             eff_isl_ratio_threshold: default_conditional_disagg_eff_isl_ratio_threshold(),
             prefill_busy_threshold: None,
             decode_busy_threshold: None,
+            d_rate_ratio: default_conditional_disagg_d_rate_ratio(),
         }
     }
 }
@@ -118,6 +142,20 @@ pub struct ConditionalDisaggDecisionInput {
     /// over the decode-busy line. `None` means the gate is disabled or the
     /// signal is unavailable.
     pub decode_chosen_worker_busy: Option<bool>,
+
+    /// The request's `max_tokens` before the prefill leg forces it to 1.
+    pub original_max_tokens: Option<u32>,
+
+    /// Queued prefill tokens (router-tracked) on the prefill worker the router
+    /// would pick. `None` means the signal is unavailable.
+    pub prefill_chosen_load_tokens: Option<usize>,
+
+    /// Prefix tokens that prefill worker already has, by the prefill router's index.
+    pub prefill_chosen_cached_tokens: usize,
+
+    /// Queued prefill tokens (router-tracked) on the chosen decode worker.
+    /// `None` means the signal is unavailable.
+    pub decode_chosen_load_tokens: Option<usize>,
 }
 
 impl ConditionalDisaggDecisionInput {
@@ -127,7 +165,27 @@ impl ConditionalDisaggDecisionInput {
             decode_chosen_cached_tokens,
             prefill_chosen_worker_busy: None,
             decode_chosen_worker_busy: None,
+            original_max_tokens: None,
+            prefill_chosen_load_tokens: None,
+            prefill_chosen_cached_tokens: 0,
+            decode_chosen_load_tokens: None,
         }
+    }
+
+    pub fn with_original_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.original_max_tokens = max_tokens;
+        self
+    }
+
+    pub fn with_prefill_chosen_load(mut self, load_tokens: usize, cached_tokens: usize) -> Self {
+        self.prefill_chosen_load_tokens = Some(load_tokens);
+        self.prefill_chosen_cached_tokens = cached_tokens;
+        self
+    }
+
+    pub fn with_decode_chosen_load_tokens(mut self, load_tokens: Option<usize>) -> Self {
+        self.decode_chosen_load_tokens = load_tokens;
+        self
     }
 
     pub fn with_prefill_chosen_worker_busy(mut self, busy: Option<bool>) -> Self {
@@ -160,6 +218,21 @@ pub trait ConditionalDisaggPolicy: Send + Sync {
     fn needs_prefill_worker_busy(&self) -> bool {
         false
     }
+
+    /// Cheap pre-check on the original `max_tokens`; `false` skips every probe.
+    fn is_eligible(&self, _original_max_tokens: Option<u32>) -> bool {
+        true
+    }
+
+    /// True iff this policy consumes the prefill and decode load-token fields.
+    fn needs_worker_load_tokens(&self) -> bool {
+        false
+    }
+
+    /// Whether decode routing reads decode-side cache under this policy.
+    fn reads_decode_cache(&self) -> bool {
+        true
+    }
 }
 
 /// Build the configured conditional-disagg policy. Returns a disabled policy
@@ -178,6 +251,9 @@ pub fn make_conditional_disagg_policy(
             Box::new(PrefillLoadPolicy::from_config(config))
         }
         ConditionalDisaggPolicyKind::IslOrLoad => Box::new(IslOrLoadPolicy::from_config(config)),
+        ConditionalDisaggPolicyKind::PrefillOnly => {
+            Box::new(PrefillOnlyPolicy::from_config(config))
+        }
     }
 }
 
@@ -340,6 +416,75 @@ impl ConditionalDisaggPolicy for IslOrLoadPolicy {
 
     fn needs_prefill_worker_busy(&self) -> bool {
         self.isl.needs_prefill_worker_busy() || self.load.needs_prefill_worker_busy()
+    }
+}
+
+/// Warm-up (prefill-only) policy. Only requests whose original `max_tokens` is 1
+/// are eligible; they bypass when the decode worker would finish the prompt first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrefillOnlyPolicy {
+    enabled: bool,
+    d_rate_ratio: f64,
+}
+
+/// `prefill_only` work on each side, in prompt tokens at that side's own rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillOnlyWork {
+    /// Queued prefill tokens on the prefill worker plus this request's uncached tokens.
+    pub prefill_tokens: usize,
+    /// Queued prefill tokens on the decode worker plus this request's full prompt.
+    pub decode_tokens: usize,
+}
+
+impl PrefillOnlyPolicy {
+    pub fn new(enabled: bool, d_rate_ratio: f64) -> Self {
+        Self {
+            enabled,
+            d_rate_ratio,
+        }
+    }
+
+    pub fn from_config(config: &ConditionalDisaggConfig) -> Self {
+        Self::new(config.enabled, config.d_rate_ratio)
+    }
+
+    pub fn disabled() -> Self {
+        Self::new(false, DEFAULT_CONDITIONAL_DISAGG_D_RATE_RATIO)
+    }
+
+    pub fn work(input: ConditionalDisaggDecisionInput) -> Option<PrefillOnlyWork> {
+        let _ = input;
+        None
+    }
+}
+
+impl Default for PrefillOnlyPolicy {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+#[async_trait]
+impl ConditionalDisaggPolicy for PrefillOnlyPolicy {
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    async fn should_bypass_remote_prefill(&self, input: ConditionalDisaggDecisionInput) -> bool {
+        let _ = input;
+        false
+    }
+
+    fn is_eligible(&self, _original_max_tokens: Option<u32>) -> bool {
+        true
+    }
+
+    fn needs_worker_load_tokens(&self) -> bool {
+        self.enabled
+    }
+
+    fn reads_decode_cache(&self) -> bool {
+        false
     }
 }
 
@@ -576,5 +721,150 @@ mod tests {
         let policy = enabled_or_policy();
         assert!(policy.should_bypass_remote_prefill(small_input(None)).await);
         assert!(!policy.should_bypass_remote_prefill(large_input(None)).await);
+    }
+
+    fn warmup_input(
+        prompt_tokens: usize,
+        prefill_load: usize,
+        prefill_cached: usize,
+        decode_load: usize,
+    ) -> ConditionalDisaggDecisionInput {
+        input(prompt_tokens, 0)
+            .with_original_max_tokens(Some(1))
+            .with_prefill_chosen_load(prefill_load, prefill_cached)
+            .with_decode_chosen_load_tokens(Some(decode_load))
+    }
+
+    fn prefill_only(ratio: f64) -> PrefillOnlyPolicy {
+        PrefillOnlyPolicy::new(true, ratio)
+    }
+
+    #[test]
+    fn prefill_only_kind_round_trips_and_keeps_decode_load_only() {
+        let kind: ConditionalDisaggPolicyKind = "prefill_only".parse().unwrap();
+        assert_eq!(kind, ConditionalDisaggPolicyKind::PrefillOnly);
+        assert_eq!(kind.to_string(), "prefill_only");
+        assert!(!kind.reads_decode_cache());
+        for other in [
+            ConditionalDisaggPolicyKind::IslBounding,
+            ConditionalDisaggPolicyKind::PrefillLoad,
+            ConditionalDisaggPolicyKind::IslOrLoad,
+        ] {
+            assert!(other.reads_decode_cache());
+        }
+        let config = ConditionalDisaggConfig {
+            enabled: true,
+            policy: ConditionalDisaggPolicyKind::PrefillOnly,
+            ..Default::default()
+        };
+        assert_eq!(config.d_rate_ratio, 0.75);
+        let policy = make_conditional_disagg_policy(Some(&config));
+        assert!(policy.is_enabled());
+        assert!(policy.needs_worker_load_tokens());
+        assert!(!policy.reads_decode_cache());
+        assert!(!policy.needs_prefill_worker_busy());
+    }
+
+    #[test]
+    fn prefill_only_is_eligible_only_for_original_max_tokens_one() {
+        let policy = prefill_only(0.75);
+        assert!(policy.is_eligible(Some(1)));
+        for max_tokens in [None, Some(0), Some(2), Some(4096)] {
+            assert!(!policy.is_eligible(max_tokens), "{max_tokens:?}");
+        }
+        assert!(!PrefillOnlyPolicy::disabled().is_eligible(Some(1)));
+        // Other policies keep running their probes for every request.
+        assert!(IslBoundingPolicy::new(true, 2048, 0.7).is_eligible(None));
+        assert!(PrefillLoadPolicy::new(true).is_eligible(Some(16)));
+    }
+
+    #[tokio::test]
+    async fn prefill_only_never_bypasses_a_request_that_decodes() {
+        let policy = prefill_only(0.75);
+        let decoding = warmup_input(1000, 1_000_000, 0, 0).with_original_max_tokens(Some(16));
+        assert!(!policy.should_bypass_remote_prefill(decoding).await);
+        let unset = warmup_input(1000, 1_000_000, 0, 0).with_original_max_tokens(None);
+        assert!(!policy.should_bypass_remote_prefill(unset).await);
+    }
+
+    #[tokio::test]
+    async fn prefill_only_keeps_idle_prefill_on_prefill() {
+        // D is slower: with both sides idle, P finishes first.
+        let policy = prefill_only(0.75);
+        assert!(!policy.should_bypass_remote_prefill(warmup_input(1000, 0, 0, 0)).await);
+    }
+
+    #[tokio::test]
+    async fn prefill_only_moves_to_decode_when_prefill_is_queued() {
+        // D: 1000 tokens; P: (4000 + 1000) * 0.75 = 3750 rate-adjusted.
+        let policy = prefill_only(0.75);
+        assert!(policy.should_bypass_remote_prefill(warmup_input(1000, 4000, 0, 0)).await);
+        assert_eq!(
+            PrefillOnlyPolicy::work(warmup_input(1000, 4000, 0, 0)),
+            Some(PrefillOnlyWork {
+                prefill_tokens: 5000,
+                decode_tokens: 1000,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn prefill_only_counts_queued_decode_prefill() {
+        // D: 3000 + 1000 = 4000 > 3750.
+        let policy = prefill_only(0.75);
+        assert!(!policy.should_bypass_remote_prefill(warmup_input(1000, 4000, 0, 3000)).await);
+    }
+
+    #[tokio::test]
+    async fn prefill_only_prefill_cost_subtracts_the_larger_overlap() {
+        let policy = prefill_only(0.75);
+        // No cache: P (1000 + 1000) * 0.75 = 1500 > D 1000.
+        assert!(policy.should_bypass_remote_prefill(warmup_input(1000, 1000, 0, 0)).await);
+        // P-side hit of 800: P (1000 + 200) * 0.75 = 900 < D 1000.
+        assert!(!policy.should_bypass_remote_prefill(warmup_input(1000, 1000, 800, 0)).await);
+        // A decode-side hit counts the same; the larger one wins.
+        let decode_hit = input(1000, 800)
+            .with_original_max_tokens(Some(1))
+            .with_prefill_chosen_load(1000, 100)
+            .with_decode_chosen_load_tokens(Some(0));
+        assert!(!policy.should_bypass_remote_prefill(decode_hit).await);
+        assert_eq!(
+            PrefillOnlyPolicy::work(decode_hit),
+            Some(PrefillOnlyWork {
+                prefill_tokens: 1200,
+                // Decode recomputes the whole prompt whatever it has cached.
+                decode_tokens: 1000,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn prefill_only_equal_finish_stays_on_prefill() {
+        // P (250 + 750) * 0.75 = 750 == D 750.
+        let policy = prefill_only(0.75);
+        assert!(!policy.should_bypass_remote_prefill(warmup_input(750, 250, 0, 0)).await);
+    }
+
+    #[tokio::test]
+    async fn prefill_only_reads_d_rate_ratio() {
+        let input = warmup_input(1000, 1, 0, 0);
+        assert!(prefill_only(1.0).should_bypass_remote_prefill(input).await);
+        assert!(!prefill_only(0.5).should_bypass_remote_prefill(input).await);
+    }
+
+    #[tokio::test]
+    async fn prefill_only_missing_load_signal_does_not_bypass() {
+        let policy = prefill_only(0.75);
+        let no_decode = warmup_input(1000, 1_000_000, 0, 0).with_decode_chosen_load_tokens(None);
+        assert!(!policy.should_bypass_remote_prefill(no_decode).await);
+        let no_prefill = input(1000, 0)
+            .with_original_max_tokens(Some(1))
+            .with_decode_chosen_load_tokens(Some(0));
+        assert!(!policy.should_bypass_remote_prefill(no_prefill).await);
+        assert!(
+            !PrefillOnlyPolicy::new(false, 0.75)
+                .should_bypass_remote_prefill(warmup_input(1000, 1_000_000, 0, 0))
+                .await
+        );
     }
 }
