@@ -1691,9 +1691,12 @@ mod tests {
             .endpoint("generate");
         let endpoint_id = endpoint.id();
         let client = endpoint.client().await.unwrap();
-        client.override_discovered_instances(vec![7]);
-        let (_prefill_tx, prefill_workers) =
-            watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
+        endpoint.register_endpoint_instance().await.unwrap();
+        let prefill_worker = client.wait_for_instances().await.unwrap()[0].id();
+        let (_prefill_tx, prefill_workers) = watch::channel(HashMap::from([(
+            prefill_worker,
+            ModelRuntimeConfig::default(),
+        )]));
         let prefill_chooser = KvRouter::new_with_worker_role(
             endpoint,
             client.clone(),
@@ -1750,7 +1753,7 @@ mod tests {
         // The two load signals the policy reads; a missing one means no bypass.
         let prefill_probe = prefill_host.prefill_route_load(&warmup()).await;
         assert!(
-            matches!(prefill_probe, Ok(Some(load)) if load.worker.worker_id == 7 && load.active_prefill_tokens == 0),
+            matches!(prefill_probe, Ok(Some(load)) if load.worker.worker_id == prefill_worker && load.active_prefill_tokens == 0),
             "prefill probe: {prefill_probe:?}"
         );
         let decode_probe = decode_host
@@ -1762,7 +1765,6 @@ mod tests {
             "decode probe: {decode_probe:?}"
         );
 
-        dynamo_runtime::logging::init();
         let request = warmup();
         let decision = router
             .plan_conditional_disagg_decode(&request, "warmup")
@@ -1788,7 +1790,7 @@ mod tests {
         })
         .await
         .expect("prefill index learns the bypassed prefix");
-        assert_eq!(load.worker.worker_id, 7);
+        assert_eq!(load.worker.worker_id, prefill_worker);
         assert_eq!(load.cached_tokens, 32);
         assert_eq!(load.active_prefill_tokens, 0);
 
