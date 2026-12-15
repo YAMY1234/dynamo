@@ -1519,8 +1519,8 @@ mod tests {
         runtime.shutdown();
     }
 
-    #[test]
-    fn prefill_only_keeps_decode_routing_load_only() {
+    #[tokio::test]
+    async fn prefill_only_keeps_decode_routing_load_only() {
         let router = active_conditional_router_with(KvRouterConfig {
             conditional_disagg_enabled: true,
             conditional_disagg_policy:
@@ -1747,6 +1747,22 @@ mod tests {
             SingleIn::new(request)
         };
 
+        // The two load signals the policy reads; a missing one means no bypass.
+        let prefill_probe = prefill_host.prefill_route_load(&warmup()).await;
+        assert!(
+            matches!(prefill_probe, Ok(Some(load)) if load.worker.worker_id == 7 && load.active_prefill_tokens == 0),
+            "prefill probe: {prefill_probe:?}"
+        );
+        let decode_probe = decode_host
+            .preview_kv_route(&warmup(), RequestPhase::Decode)
+            .await
+            .map(|preview| preview.signals);
+        assert!(
+            matches!(decode_probe, Ok(signals) if signals.active_prefill_tokens == Some(0)),
+            "decode probe: {decode_probe:?}"
+        );
+
+        dynamo_runtime::logging::init();
         let request = warmup();
         let decision = router
             .plan_conditional_disagg_decode(&request, "warmup")
