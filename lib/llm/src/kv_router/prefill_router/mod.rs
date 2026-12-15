@@ -1623,6 +1623,173 @@ mod tests {
         }
     }
 
+    /// prefill_only on approximate (no KV events) routers, as the pack runs it.
+    #[tokio::test]
+    async fn prefill_only_bypass_works_with_approximate_routers() {
+        use crate::kv_router::{KvRouter, LlmDispatch};
+        use crate::worker_type::WorkerType;
+        use dynamo_kv_router::config::ConditionalDisaggPolicyKind;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let approximate = KvRouterConfig {
+            skip_initial_worker_wait: true,
+            use_kv_events: false,
+            ..Default::default()
+        };
+
+        let endpoint = distributed
+            .namespace("prefill-only-approximate")
+            .unwrap()
+            .component("decode")
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let decode_worker = client.wait_for_instances().await.unwrap()[0].id();
+        let (_decode_tx, decode_workers) = watch::channel(HashMap::from([(
+            decode_worker,
+            ModelRuntimeConfig::default(),
+        )]));
+        let decode_chooser = KvRouter::new_with_worker_role(
+            endpoint,
+            client.clone(),
+            decode_workers,
+            None,
+            16,
+            SelectionPolicySource::Registry,
+            Some(approximate.clone()),
+            None,
+            Some(WorkerType::Decode),
+            "decode",
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let decode_host = Arc::new(
+            RoutingHost::builder(client, RouterMode::KV)
+                .kv_router(Arc::new(decode_chooser))
+                .dispatch(Arc::new(RecordingDecodeDispatch::default()) as LlmDispatch)
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let endpoint = distributed
+            .namespace("prefill-only-approximate")
+            .unwrap()
+            .component("prefill")
+            .unwrap()
+            .endpoint("generate");
+        let endpoint_id = endpoint.id();
+        let client = endpoint.client().await.unwrap();
+        client.override_discovered_instances(vec![7]);
+        let (_prefill_tx, prefill_workers) =
+            watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
+        let prefill_chooser = KvRouter::new_with_worker_role(
+            endpoint,
+            client.clone(),
+            prefill_workers,
+            None,
+            16,
+            SelectionPolicySource::Registry,
+            Some(approximate),
+            None,
+            Some(WorkerType::Prefill),
+            "prefill",
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let prefill_host = Arc::new(
+            RoutingHost::builder(client, RouterMode::KV)
+                .kv_router(Arc::new(prefill_chooser))
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        // Both sides idle: decode finishes first only when it prefills faster.
+        let router = active_conditional_router_with(KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_policy: ConditionalDisaggPolicyKind::PrefillOnly,
+            conditional_disagg_d_rate_ratio: 2.0,
+            ..Default::default()
+        });
+        assert!(router.decode_routing_host.set(decode_host.clone()).is_ok());
+        router.binding.store(Some(Arc::new(PrefillBinding {
+            target_id: crate::discovery::WorkerSetTargetId::Legacy(endpoint_id.clone()),
+            endpoint_id,
+            router: prefill_host.clone(),
+            prefill_router_mode: RouterMode::KV,
+        })));
+        let warmup = || {
+            let mut request = PreprocessedRequest::builder()
+                .model("test".to_string())
+                .token_ids((1..=32).collect::<Vec<u32>>())
+                .stop_conditions(Default::default())
+                .sampling_options(Default::default())
+                .output_options(Default::default())
+                .build()
+                .unwrap();
+            request.stop_conditions.max_tokens = Some(1);
+            SingleIn::new(request)
+        };
+
+        let request = warmup();
+        let decision = router
+            .plan_conditional_disagg_decode(&request, "warmup")
+            .await
+            .unwrap()
+            .expect("idle decode at d_rate_ratio 2 takes the request");
+        assert_eq!(decision.plan.worker().worker_id, decode_worker);
+        assert_eq!(router.bypass_stats.counts().bypassed, 1);
+
+        // Prefill's approximate index holds the prefix on the worker it would have used.
+        let load = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let load = prefill_host
+                    .prefill_route_load(&warmup())
+                    .await
+                    .unwrap()
+                    .expect("prefill probe routes");
+                if load.cached_tokens > 0 {
+                    return load;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prefill index learns the bypassed prefix");
+        assert_eq!(load.worker.worker_id, 7);
+        assert_eq!(load.cached_tokens, 32);
+        assert_eq!(load.active_prefill_tokens, 0);
+
+        // In flight, the bypassed prompt is decode's queued prefill (the D load).
+        let _in_flight = decode_host
+            .dispatch_kv_plan(request, decision.plan)
+            .await
+            .unwrap();
+        let preview = decode_host
+            .preview_kv_route(&warmup(), RequestPhase::Decode)
+            .await
+            .unwrap();
+        assert_eq!(preview.signals.active_prefill_tokens, Some(32));
+        drop(router);
+        runtime.shutdown();
+    }
+
     #[tokio::test]
     async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
         use crate::kv_router::KvRouter;
