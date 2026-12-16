@@ -1,17 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use dynamo_runtime::pipeline::SingleIn;
+use dynamo_runtime::pipeline::{AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn};
+use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_worker_selection::host::{ConditionalDisaggDecisionInput, PrefillOnlyPolicy};
+use futures::StreamExt;
 
 use super::PrefillRouter;
 use crate::kv_router::routing_host::{PrefillRouteLoad, RoutePlan, RoutePlanSignals, is_cancelled};
 use dynamo_frontend_protocols::{
-    request_state::tracker::RequestPhase, worker::llm_backend::PreprocessedRequest,
+    request_state::tracker::RequestPhase,
+    worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
 };
 
 const PREFILL_ONLY_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
@@ -65,6 +69,44 @@ impl BypassStats {
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
             decode_tokens: self.decode_tokens.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Requests that decode (original `max_tokens` != 1), counted from router entry
+/// until their response stream is dropped. `prefill_only` bypasses only at zero.
+#[derive(Debug, Default)]
+pub(super) struct GeneratingInFlight(Arc<AtomicUsize>);
+
+pub(super) struct GeneratingGuard(Arc<AtomicUsize>);
+
+impl GeneratingInFlight {
+    pub(super) fn enter(&self) -> GeneratingGuard {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        GeneratingGuard(self.0.clone())
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl GeneratingGuard {
+    pub(super) fn hold_until_end(
+        self,
+        response_stream: ManyOut<Annotated<LLMEngineOutput>>,
+    ) -> ManyOut<Annotated<LLMEngineOutput>> {
+        let ctx = response_stream.context();
+        let held = response_stream.map(move |item| {
+            let _guard = &self;
+            item
+        });
+        ResponseStream::new(Box::pin(held), ctx)
+    }
+}
+
+impl Drop for GeneratingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -157,7 +199,9 @@ impl PrefillRouter {
                 input =
                     input.with_prefill_chosen_load(load.active_prefill_tokens, load.cached_tokens);
             }
-            input = input.with_decode_chosen_load_tokens(signals.active_prefill_tokens);
+            input = input
+                .with_decode_chosen_load_tokens(signals.active_prefill_tokens)
+                .with_generating_in_flight(Some(self.generating_in_flight.count()));
         }
         if self.conditional_disagg_policy.needs_prefill_worker_busy() {
             let busy = match self.peek_prefill_chosen_worker_busy(request).await {
@@ -237,6 +281,7 @@ impl PrefillRouter {
                 decode_cached_tokens = input.decode_chosen_cached_tokens,
                 prefill_work_tokens = ?work.map(|work| work.prefill_tokens),
                 decode_work_tokens = ?work.map(|work| work.decode_tokens),
+                generating_in_flight = ?input.generating_in_flight,
                 bypass,
                 "Conditional disagg prefill-only decision"
             );
@@ -246,6 +291,7 @@ impl PrefillRouter {
                     bypassed = counts.bypassed,
                     prefill_prompt_tokens = counts.prefill_tokens,
                     decode_prompt_tokens = counts.decode_tokens,
+                    generating_in_flight = ?input.generating_in_flight,
                     "Conditional disagg prefill-only totals"
                 );
             }

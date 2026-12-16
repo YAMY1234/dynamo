@@ -170,6 +170,7 @@ impl PrefillRouter {
             conditional_disagg_prefill_busy_threshold: None,
             conditional_disagg_decode_busy_threshold: None,
             bypass_stats: Default::default(),
+            generating_in_flight: Default::default(),
             prefill_load_estimator: None,
             model_name: String::new(), // Not used for disabled router
             namespace: String::new(),  // Not used for disabled router
@@ -230,6 +231,7 @@ impl PrefillRouter {
             conditional_disagg_prefill_busy_threshold,
             conditional_disagg_decode_busy_threshold,
             bypass_stats: Default::default(),
+            generating_in_flight: Default::default(),
             prefill_load_estimator,
             model_name,
             namespace,

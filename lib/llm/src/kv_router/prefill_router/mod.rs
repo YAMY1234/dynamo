@@ -288,6 +288,7 @@ pub struct PrefillRouter {
     /// Dedicated decode-busy guard threshold. `None` means disabled.
     conditional_disagg_decode_busy_threshold: Option<f64>,
     bypass_stats: conditional_bypass::BypassStats,
+    generating_in_flight: conditional_bypass::GeneratingInFlight,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     /// Model name (used for logging / lifecycle messages).
     model_name: String,
@@ -436,6 +437,27 @@ impl
     > for PrefillRouter
 {
     async fn generate(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+        next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+        // Requests the policy can never bypass (prefill_only: the ones that decode)
+        // are counted until their response stream ends.
+        let policy = &self.conditional_disagg_policy;
+        let counted = policy.is_enabled()
+            && !policy.is_eligible(request.stop_conditions.max_tokens)
+            && request.get_annotation_value("query_instance_id").is_none();
+        let generating = counted.then(|| self.generating_in_flight.enter());
+        let response_stream = self.route(request, next).await?;
+        Ok(match generating {
+            Some(guard) => guard.hold_until_end(response_stream),
+            None => response_stream,
+        })
+    }
+}
+
+impl PrefillRouter {
+    async fn route(
         &self,
         request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
@@ -1765,6 +1787,18 @@ mod tests {
             "decode probe: {decode_probe:?}"
         );
 
+        // While a request that decodes is in flight, the same warm-up stays on prefill.
+        let decoding = router.generating_in_flight.enter();
+        assert!(
+            router
+                .plan_conditional_disagg_decode(&warmup(), "warmup-while-decoding")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(decoding);
+        assert_eq!(router.bypass_stats.counts().bypassed, 0);
+
         let request = warmup();
         let decision = router
             .plan_conditional_disagg_decode(&request, "warmup")
@@ -1806,6 +1840,41 @@ mod tests {
         assert_eq!(preview.signals.active_prefill_tokens, Some(32));
         drop(router);
         runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_only_counts_decoding_requests_until_their_stream_drops() {
+        let router = active_conditional_router_with(KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_policy:
+                dynamo_kv_router::config::ConditionalDisaggPolicyKind::PrefillOnly,
+            ..Default::default()
+        });
+        let next = Arc::new(CountingDecodeHost::default());
+        let request = |max_tokens| {
+            let mut request = inference_request();
+            request.stop_conditions.max_tokens = max_tokens;
+            SingleIn::new(request)
+        };
+        // No prefill target: each request is forwarded straight to `next`.
+        let mut decoding = router.generate(request(Some(16)), next.clone()).await.unwrap();
+        let unbounded = router.generate(request(None), next.clone()).await.unwrap();
+        let warmup = router.generate(request(Some(1)), next.clone()).await.unwrap();
+        assert_eq!(next.requests.load(Ordering::Relaxed), 3);
+        assert_eq!(router.generating_in_flight.count(), 2);
+        drop(warmup);
+        assert_eq!(router.generating_in_flight.count(), 2);
+        assert!(decoding.next().await.is_none());
+        drop(decoding);
+        assert_eq!(router.generating_in_flight.count(), 1);
+        drop(unbounded);
+        assert_eq!(router.generating_in_flight.count(), 0);
+
+        // Other policies never read the count, so they never take it.
+        let isl = active_conditional_router();
+        let decoding = isl.generate(request(Some(16)), next.clone()).await.unwrap();
+        assert_eq!(isl.generating_in_flight.count(), 0);
+        drop(decoding);
     }
 
     #[tokio::test]

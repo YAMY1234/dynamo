@@ -159,6 +159,10 @@ pub struct ConditionalDisaggDecisionInput {
     /// Queued prefill tokens (router-tracked) on the chosen decode worker.
     /// `None` means the signal is unavailable.
     pub decode_chosen_load_tokens: Option<usize>,
+
+    /// Requests in flight at the router whose original `max_tokens` is not 1
+    /// (they decode). `None` means the count is unavailable.
+    pub generating_in_flight: Option<usize>,
 }
 
 impl ConditionalDisaggDecisionInput {
@@ -172,6 +176,7 @@ impl ConditionalDisaggDecisionInput {
             prefill_chosen_load_tokens: None,
             prefill_chosen_cached_tokens: 0,
             decode_chosen_load_tokens: None,
+            generating_in_flight: None,
         }
     }
 
@@ -188,6 +193,11 @@ impl ConditionalDisaggDecisionInput {
 
     pub fn with_decode_chosen_load_tokens(mut self, load_tokens: Option<usize>) -> Self {
         self.decode_chosen_load_tokens = load_tokens;
+        self
+    }
+
+    pub fn with_generating_in_flight(mut self, count: Option<usize>) -> Self {
+        self.generating_in_flight = count;
         self
     }
 
@@ -423,7 +433,9 @@ impl ConditionalDisaggPolicy for IslOrLoadPolicy {
 }
 
 /// Warm-up (prefill-only) policy. Only requests whose original `max_tokens` is 1
-/// are eligible; they bypass when the decode worker would finish the prompt first.
+/// are eligible; they bypass when no request that decodes is in flight and the
+/// decode worker would finish the prompt first. A decoding batch on the decode
+/// worker would stall behind a local prefill, which this cost model does not price.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrefillOnlyPolicy {
     enabled: bool,
@@ -502,7 +514,8 @@ impl ConditionalDisaggPolicy for PrefillOnlyPolicy {
     async fn should_bypass_remote_prefill(&self, input: ConditionalDisaggDecisionInput) -> bool {
         self.is_eligible(input.original_max_tokens)
             && (self.force_decode
-                || Self::work(input).is_some_and(|work| self.decode_finishes_first(work)))
+                || (input.generating_in_flight == Some(0)
+                    && Self::work(input).is_some_and(|work| self.decode_finishes_first(work))))
     }
 
     fn is_eligible(&self, original_max_tokens: Option<u32>) -> bool {
@@ -763,6 +776,7 @@ mod tests {
             .with_original_max_tokens(Some(1))
             .with_prefill_chosen_load(prefill_load, prefill_cached)
             .with_decode_chosen_load_tokens(Some(decode_load))
+            .with_generating_in_flight(Some(0))
     }
 
     fn prefill_only(ratio: f64) -> PrefillOnlyPolicy {
@@ -933,6 +947,25 @@ mod tests {
             })
             .should_bypass_remote_prefill(warmup_input(1000, 0, 1000, 0))
             .await
+        );
+    }
+
+    #[tokio::test]
+    async fn prefill_only_stays_on_prefill_while_a_request_decodes() {
+        // Prefill is far behind, so only the in-flight count keeps the request there.
+        let policy = prefill_only(0.75);
+        let queued = warmup_input(1000, 1_000_000, 0, 0);
+        assert!(policy.should_bypass_remote_prefill(queued).await);
+        for count in [Some(1), Some(90), None] {
+            let decoding = queued.with_generating_in_flight(count);
+            assert!(!policy.should_bypass_remote_prefill(decoding).await, "{count:?}");
+        }
+        // force_decode is an accuracy switch for the decode path: it ignores the count.
+        let forced = prefill_only(0.75).with_force_decode(true);
+        assert!(
+            forced
+                .should_bypass_remote_prefill(queued.with_generating_in_flight(Some(90)))
+                .await
         );
     }
 
