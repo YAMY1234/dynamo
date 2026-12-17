@@ -353,6 +353,10 @@ where
     }
 }
 
+/// Set the first time a response ends at the engine's finish, to log that once per process.
+static STREAM_END_ON_FINISH_ENGAGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Reads the engine's stream to its end off the response path, so the stages below Backend
 /// (router, transport) still see it end normally after the client has the whole response.
 fn spawn_engine_stream_drain<S>(mut stream: S)
@@ -363,6 +367,12 @@ where
         + Send
         + 'static,
 {
+    if !STREAM_END_ON_FINISH_ENGAGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            "ENGAGED {}: a response ended at the engine's last finish chunk",
+            env_llm::DYN_ENABLE_STREAM_END_ON_FINISH
+        );
+    }
     tokio::spawn(async move {
         while let Some(item) = stream.next().await {
             if item.is_error() {
