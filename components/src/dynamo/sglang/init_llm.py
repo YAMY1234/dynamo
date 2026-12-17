@@ -269,6 +269,15 @@ async def init_decode(
         and server_args.node_rank == 0
     ):
         await _warmup_decode_engine(engine, server_args)
+    elif (
+        attached_engine is None
+        and server_args.disaggregation_mode == "decode"
+        and server_args.node_rank == 0
+    ):
+        from dynamo.sglang._disagg import _bootjit_warmup_on, warmup_decode_engine_disagg
+
+        if _bootjit_warmup_on():
+            await warmup_decode_engine_disagg(engine, server_args.disaggregation_bootstrap_port)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint

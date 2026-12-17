@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Mapping
 from typing import Any, Optional
 
@@ -150,6 +151,108 @@ def get_sglang_worker_group_id(server_args) -> Optional[str]:
         return None
 
 
+# BOOTJIT (12-17): boot runs the out-of-graph step code (admission, page allocation, sampling, speculative
+# accept/commit, draft prep) that CUDA-graph capture does not, so its JIT compiles happen before registration.
+# Requests use FAKE_BOOTSTRAP_HOST (no KV transfer); DYN_SGLANG_BOOTJIT_WARMUP=0 turns both passes off.
+_STAGGER = 5  # output tokens between finishes: more than one verify step commits at accept length ~4
+
+
+def _bootjit_warmup_on() -> bool:
+    return os.environ.get("DYN_SGLANG_BOOTJIT_WARMUP", "1") != "0"
+
+
+def decode_warmup_plan(
+    dp_size: int, per_rank: int, page_size: int
+) -> list[list[tuple[int, int, int, float]]]:
+    """Waves of (dp_rank, prompt_len, max_new_tokens, start_delay_s) for the disagg decode warmup.
+
+    Drain waves: a wave starts n requests per rank together; outputs _STAGGER tokens apart finish one per step, so
+    the rank runs every batch size from n down to n - K (K staggered outputs in one page), then the rest finish
+    together. The next wave starts at n - K - 1, until the rank has run every size from per_rank to 1. The last
+    wave admits three groups into a running batch, with first-group sizes that differ across ranks.
+    Prompt + output <= page_size - 4: a prompt fills no page and at release a request owns no full page. Every
+    fourth request ends within 4 tokens of the page end, so its decode allocates a second page; the others end
+    at least 20 tokens before it unless their output alone is longer."""
+    top = page_size - 8
+    k = (top - 1) // _STAGGER
+    stag = [_STAGGER * (j + 1) for j in range(k)]
+
+    def req(rank: int, i: int, new: int, delay: float = 0.0) -> tuple:
+        span = page_size - 4 if i % 4 == 3 else page_size - 24
+        return rank, max(4, span - new), new, delay
+
+    waves, start = [], per_rank
+    while start >= 1:
+        news = stag[: min(k, start - 1)]
+        news += [top] * (start - len(news))
+        waves.append([req(rank, i, new) for rank in range(dp_size) for i, new in enumerate(news)])
+        start -= k + 1
+    mixed = []
+    for rank in range(dp_size):
+        g1 = min(per_rank, 1 + (5 * rank) % 16)
+        g2 = min(16, per_rank - g1)
+        for i in range(per_rank):
+            mixed.append(req(rank, i, stag[i % k], 0.0 if i < g1 else 0.1 if i < g1 + g2 else 0.2))
+    waves.append(mixed)
+    return waves
+
+
+def prefill_warmup_plan(dp_size: int) -> list[list[tuple[int, int, int, float]]]:
+    """Prefill shapes the 4-token warmup misses: a 48-token forward (33-64 tokens), then 48 concurrent prompts of
+    33-79 tokens per rank (batches whose token totals are not multiples of 16)."""
+    return [
+        [(rank, 48, 1, 0.0) for rank in range(dp_size)],
+        [(rank, 33 + (7 * i) % 47, 1, 0.0) for rank in range(dp_size) for i in range(48)],
+    ]
+
+
+async def _fake_waves(engine: sgl.Engine, bootstrap_port: int, waves: list, room_base: int) -> None:
+    """Run each wave's fake-transfer requests concurrently (model-default sampling), one wave after another."""
+    from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+
+    async def _one(room: int, rank: int, prompt_len: int, max_new: int, delay: float) -> None:
+        if delay:
+            await asyncio.sleep(delay)
+        results = await engine.async_generate(
+            input_ids=[10 + j % 1000 for j in range(prompt_len)],
+            sampling_params={"max_new_tokens": max_new, "ignore_eos": True},
+            stream=True,
+            bootstrap_host=FAKE_BOOTSTRAP_HOST,
+            bootstrap_port=bootstrap_port,
+            bootstrap_room=room,
+            routed_dp_rank=rank,
+        )
+        async for _ in results:
+            pass
+
+    room = room_base
+    for wave in waves:
+        await asyncio.gather(*(_one(room + i, *req) for i, req in enumerate(wave)))
+        room += len(wave)
+
+
+async def warmup_decode_engine_disagg(engine: sgl.Engine, bootstrap_port: int) -> None:
+    """Run the decode step on every decode DP rank before the worker registers (decode_warmup_plan).
+
+    Fake-transfer requests reach no prefill worker and no KV directory; with prompts under one page the decode
+    keeper claims and protects nothing, so every page goes back to SGLang's free lists at release. Raises on
+    timeout or failure, like the prefill warmup."""
+    server_args = engine.tokenizer_manager.server_args
+    dp_size, _ = sglang_dp_layout(server_args)
+    per_rank = max(1, (server_args.max_running_requests or 48 * dp_size) // dp_size)
+    waves = decode_warmup_plan(dp_size, per_rank, server_args.page_size or 128)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    logging.info(
+        "BOOTJIT decode warmup starting: %d DP ranks, %d waves, %d requests",
+        dp_size, len(waves), sum(len(w) for w in waves),
+    )
+    await asyncio.wait_for(
+        _fake_waves(engine, bootstrap_port, waves, 1 << 62), timeout=_PREFILL_WARMUP_TIMEOUT_S
+    )
+    logging.info("BOOTJIT decode warmup complete in %.1fs", loop.time() - started)
+
+
 async def warmup_prefill_engine(engine: sgl.Engine, bootstrap_port: int) -> None:
     """Warm every prefill DP rank through the disagg path.
 
@@ -182,6 +285,8 @@ async def warmup_prefill_engine(engine: sgl.Engine, bootstrap_port: int) -> None
 
     async def _do_warmup() -> None:
         await asyncio.gather(*(_warmup_dp_rank(i) for i in range(dp_size)))
+        if _bootjit_warmup_on():
+            await _fake_waves(engine, bootstrap_port, prefill_warmup_plan(dp_size), 1 << 61)
 
     logging.info("SGLang prefill warmup starting...")
     await asyncio.wait_for(_do_warmup(), timeout=_PREFILL_WARMUP_TIMEOUT_S)
