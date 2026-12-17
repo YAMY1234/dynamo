@@ -29,6 +29,7 @@ use futures::stream::{Stream, StreamExt};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::dynamo_nvtx_range;
 use dynamo_runtime::{
+    config::{env_is_truthy, environment_names::llm as env_llm},
     error::{DynamoError, ErrorClass},
     pipeline::{
         AsyncEngineContextProvider, ManyOut, Operator, ResponseStream, ServerStreamingEngine,
@@ -63,6 +64,20 @@ pub type ExecutionContext = ServerStreamingEngine<PreprocessedRequest, Execution
 pub struct Backend {
     pub tokenizer: Option<Tokenizer>, // Handles token encoding/decoding
     validate_engine_decode: bool,     // Enable validation of engine decoding
+    /// End the response stream once the engine has finished every choice, without waiting for
+    /// the engine's end-of-stream (`DYN_ENABLE_STREAM_END_ON_FINISH`, off by default).
+    end_stream_on_finish: bool,
+}
+
+/// Whether every requested choice has ended, here or at the engine.
+fn every_choice_ended(
+    locally_finished: &HashSet<u32>,
+    engine_finished: &HashSet<u32>,
+    choices: usize,
+) -> bool {
+    (0u32..)
+        .take(choices)
+        .all(|idx| locally_finished.contains(&idx) || engine_finished.contains(&idx))
 }
 
 /// Whether the engine still needs telling to stop: every requested choice has
@@ -119,6 +134,12 @@ struct DecoderState<S> {
     /// When `false`, `jailed_text` is left unset on every chunk rather than snapshotting the
     /// decoder's withheld state for a checkpoint nothing can ever consume.
     migration_possible: bool,
+    /// See [`Backend::end_stream_on_finish`].
+    end_stream_on_finish: bool,
+    /// Set with `finished` when the engine itself finished every choice. Its end-of-stream
+    /// carries nothing for the client, so the stream ends here and the engine's stream is read
+    /// to its end in the background instead of being dropped.
+    drain_engine_stream: bool,
 }
 
 /// Decodes one vocabulary ID for per-token logprob metadata.
@@ -213,6 +234,7 @@ impl Backend {
         Arc::new(Self {
             tokenizer: Some(tokenizer),
             validate_engine_decode: false,
+            end_stream_on_finish: env_is_truthy(env_llm::DYN_ENABLE_STREAM_END_ON_FINISH),
         })
     }
 
@@ -224,6 +246,7 @@ impl Backend {
                 Arc::new(Self {
                     tokenizer: None,
                     validate_engine_decode: false,
+                    end_stream_on_finish: env_is_truthy(env_llm::DYN_ENABLE_STREAM_END_ON_FINISH),
                 })
             }
         }
@@ -257,6 +280,8 @@ impl Backend {
             pending_flush: Vec::new(),
             stream_ended: false,
             migration_possible: params.migration_possible,
+            end_stream_on_finish: self.end_stream_on_finish,
+            drain_engine_stream: false,
         })
     }
 }
@@ -302,7 +327,11 @@ struct DecoderStream<S> {
 
 impl<S> Stream for DecoderStream<S>
 where
-    S: Stream<Item = Annotated<LLMEngineOutput>> + AsyncEngineContextProvider + Unpin,
+    S: Stream<Item = Annotated<LLMEngineOutput>>
+        + AsyncEngineContextProvider
+        + Unpin
+        + Send
+        + 'static,
 {
     type Item = Annotated<BackendOutput>;
 
@@ -313,11 +342,38 @@ where
         match ready!(state.poll_step(cx)) {
             Some(output) => Poll::Ready(Some(backend_output(output))),
             None => {
-                self.state = None;
+                if let Some(state) = self.state.take()
+                    && state.drain_engine_stream
+                {
+                    spawn_engine_stream_drain(state.stream);
+                }
                 Poll::Ready(None)
             }
         }
     }
+}
+
+/// Reads the engine's stream to its end off the response path, so the stages below Backend
+/// (router, transport) still see it end normally after the client has the whole response.
+fn spawn_engine_stream_drain<S>(mut stream: S)
+where
+    S: Stream<Item = Annotated<LLMEngineOutput>>
+        + AsyncEngineContextProvider
+        + Unpin
+        + Send
+        + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(item) = stream.next().await {
+            if item.is_error() {
+                let context = stream.context();
+                tracing::warn!(
+                    request_id = context.id(),
+                    "engine error after every choice had finished; the response was already complete"
+                );
+            }
+        }
+    });
 }
 
 impl<S> DecoderState<S>
@@ -459,6 +515,15 @@ where
                         ) {
                             self.stream.context().stop_generating();
                             self.finished = true;
+                        } else if self.end_stream_on_finish
+                            && every_choice_ended(
+                                &self.finished_choices,
+                                &self.engine_finished_choices,
+                                self.decoders.len(),
+                            )
+                        {
+                            self.finished = true;
+                            self.drain_engine_stream = true;
                         }
                     }
                     // This path bypasses the decoder entirely (the engine pre-decoded
@@ -602,6 +667,15 @@ where
                     ) {
                         self.stream.context().stop_generating();
                         self.finished = true;
+                    } else if self.end_stream_on_finish
+                        && every_choice_ended(
+                            &self.finished_choices,
+                            &self.engine_finished_choices,
+                            decoders_count,
+                        )
+                    {
+                        self.finished = true;
+                        self.drain_engine_stream = true;
                     }
                 }
 
@@ -2901,6 +2975,114 @@ mod tests {
             "the engine's stream must be dropped when a local stop ends Backend's stream"
         );
         assert!(stream.next().await.is_none(), "an ended stream stays ended");
+    }
+
+    /// Sends what the test pushes into a channel, through an [`EndGuardStream`].
+    struct ChannelEngine {
+        rx: std::sync::Mutex<
+            Option<tokio::sync::mpsc::UnboundedReceiver<Annotated<LLMEngineOutput>>>,
+        >,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+        for ChannelEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let rx = self.rx.lock().unwrap().take().expect("one request");
+            let guarded = EndGuardStream {
+                inner: Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)),
+                ended: false,
+                overpolled: Arc::default(),
+                dropped: self.dropped.clone(),
+            };
+            Ok(ResponseStream::new(Box::pin(guarded), request.context()))
+        }
+    }
+
+    /// Backend's response to a one-choice request, from an engine that sends what the test
+    /// pushes into the returned sender, and the flag that says the engine's stream was dropped.
+    async fn channel_response(
+        end_stream_on_finish: bool,
+    ) -> (
+        ManyOut<Annotated<BackendOutput>>,
+        tokio::sync::mpsc::UnboundedSender<Annotated<LLMEngineOutput>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+        let backend = Backend {
+            tokenizer: Some(Tokenizer::from(tokenizer)),
+            validate_engine_decode: false,
+            end_stream_on_finish,
+        };
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            Arc::new(ChannelEngine {
+                rx: std::sync::Mutex::new(Some(rx)),
+                dropped: dropped.clone(),
+            });
+        let stream = Operator::generate(&backend, SingleIn::new(jailing_request(1)), engine)
+            .await
+            .expect("backend generation succeeds");
+        (stream, tx, dropped)
+    }
+
+    /// With `end_stream_on_finish`, Backend's stream ends with the engine's last finish chunk,
+    /// before the engine's stream ends, and the engine's stream is still read to its end.
+    #[tokio::test]
+    async fn backend_ends_the_stream_at_engine_finish_and_reads_the_engine_stream_to_its_end() {
+        let (mut stream, tx, dropped) = channel_response(true).await;
+        tx.send(scripted(1, 0, Some(FinishReason::Stop))).unwrap();
+        let data = stream
+            .next()
+            .await
+            .and_then(|last| last.data)
+            .expect("the finish chunk");
+        assert_eq!(data.text.as_deref(), Some("abc"));
+        assert!(data.finish_reason.is_some());
+        assert!(matches!(
+            futures::poll!(stream.next()),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(
+            !stream.context().is_stopped(),
+            "the engine is not told to stop"
+        );
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        // What the engine sends after its finish is read, not passed on.
+        tx.send(Annotated::from_error("late")).unwrap();
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the engine's stream is read to its end, then dropped");
+        assert!(stream.next().await.is_none(), "an ended stream stays ended");
+    }
+
+    /// Without `end_stream_on_finish`, Backend's stream ends only when the engine's ends.
+    #[tokio::test]
+    async fn backend_waits_for_the_engine_end_of_stream_when_end_on_finish_is_off() {
+        let (mut stream, tx, dropped) = channel_response(false).await;
+        tx.send(scripted(1, 0, Some(FinishReason::Stop))).unwrap();
+        let data = stream
+            .next()
+            .await
+            .and_then(|last| last.data)
+            .expect("the finish chunk");
+        assert!(data.finish_reason.is_some());
+        assert!(futures::poll!(stream.next()).is_pending());
+        drop(tx);
+        assert!(stream.next().await.is_none());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// An engine stream that returns `Pending` before each chunk gives the same output as one

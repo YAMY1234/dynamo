@@ -496,6 +496,15 @@ pub mod llm {
     /// Set to `0` or leave unset to disable the timeout (default: disabled).
     pub const DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS: &str = "DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS";
 
+    /// End a response stream as soon as the engine has finished every choice.
+    ///
+    /// The usage chunk and `[DONE]` then go out with the last chunk instead of waiting for the
+    /// engine's separate end-of-stream; the engine's stream is still read to its end in the
+    /// background, and an error the engine sends after that is logged, not sent. Off by default:
+    /// enable it only for engines that send nothing the client needs after the last choice's
+    /// finish chunk. Read once when the pipeline is built.
+    pub const DYN_ENABLE_STREAM_END_ON_FINISH: &str = "DYN_ENABLE_STREAM_END_ON_FINISH";
+
     /// Pre-commit peek window in milliseconds for the streaming chat,
     /// completions, responses, and Anthropic messages paths. Controls how long
     /// the frontend polls the engine stream for a synchronous backend error
@@ -1193,6 +1202,7 @@ mod tests {
             llm::DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS,
             llm::DYN_HTTP_OVERLOAD_STATUS_CODE,
             llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS,
+            llm::DYN_ENABLE_STREAM_END_ON_FINISH,
             llm::DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS,
             llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY,
             llm::DYN_LORA_ENABLED,
