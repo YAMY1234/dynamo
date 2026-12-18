@@ -117,6 +117,28 @@ def test_worker_gc_freeze_only_reaches_shared_engine_once(
     assert actual_local_events == local_events
 
 
+@pytest.mark.parametrize(
+    ("attached", "child_index", "mode", "node_rank", "runs"),
+    [
+        (False, 0, "decode", 0, True),  # single worker owns its engine
+        (True, 0, "decode", 0, True),  # gateway child 0: the parent cannot generate
+        (True, 1, "decode", 0, False),  # other children: once per engine
+        (False, 0, "decode", 1, False),  # non-leader node
+        (True, 0, "prefill", 0, False),
+    ],
+)
+def test_decode_bootjit_runs_once_per_engine(
+    monkeypatch, attached, child_index, mode, node_rank, runs
+):
+    from dynamo.sglang import init_llm
+
+    monkeypatch.setattr(init_llm, "gateway_child_index", lambda: child_index)
+    args = _server_args(disaggregation_mode=mode, node_rank=node_rank)
+    assert (
+        init_llm._runs_decode_bootjit(object() if attached else None, args) is runs
+    )
+
+
 def test_effective_count_from_either_flag(not_a_child):
     assert gateway.effective_gateway_workers(_server_args(1), _dyn()) == 1
     assert gateway.effective_gateway_workers(_server_args(8), _dyn()) == 8

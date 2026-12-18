@@ -189,6 +189,16 @@ async def _freeze_worker_gc_after_init(
     await engine.tokenizer_manager.freeze_gc()
 
 
+def _runs_decode_bootjit(attached_engine: Optional[object], server_args) -> bool:
+    """The disagg decode pass runs once per engine, in the process that serves its requests first: the worker
+    itself, or gateway child 0 (the gateway parent's tokenizer is a router that cannot generate)."""
+    return (
+        (attached_engine is None or gateway_child_index() == 0)
+        and server_args.disaggregation_mode == "decode"
+        and server_args.node_rank == 0
+    )
+
+
 async def init_decode(
     runtime: DistributedRuntime,
     config: Config,
@@ -269,11 +279,7 @@ async def init_decode(
         and server_args.node_rank == 0
     ):
         await _warmup_decode_engine(engine, server_args)
-    elif (
-        attached_engine is None
-        and server_args.disaggregation_mode == "decode"
-        and server_args.node_rank == 0
-    ):
+    elif _runs_decode_bootjit(attached_engine, server_args):
         from dynamo.sglang._disagg import _bootjit_warmup_on, warmup_decode_engine_disagg
 
         if _bootjit_warmup_on():
